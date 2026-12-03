@@ -1,5 +1,51 @@
 # Changelog — Gaming Content Agent
 
+## 2026-12-03 — 1.2 — Bezpečnostní, spolehlivostní a funkční audit (Code Review + 10 vylepšení)
+
+Kompletní oprava všech nálezů z hloubkového code review (kritické, vysoké, střední i drobné vady) a implementace 10 provozních vylepšení napříč Python pipeline, Flask dashboardem, frontendem a všemi 3 WordPress PHP pluginy.
+
+### Kritické a bezpečnostní opravy
+- **`article_cleanup.py` + `gamefo-polylang-rest.php` (v1.4.0):** Nový autoritativní endpoint `GET /wp-json/gamefo/v1/media-usage/{id}` kontroluje použití média v `_thumbnail_id`, `gameinfo_section_images`, `post_parent` i `post_content` napříč všemi jazyky a CPT (při 404/chybě fail-safe nemaže). Mazání probíhá v bezpečném pořadí: nejprve posty, až po potvrzení deduplikovaná nesdílená média; při chybě ověření překladu se post přeskočí.
+- **`web/static/js/dashboard.js` + `auth_bootstrap.js` + `web/__init__.py`:** Oprava XSS při parsování `articleResult.en` (nahrazeno `DOMParser`), explicitní `escapeHtml` (včetně `"` a `'`), striktní allowlist sanitizer pro články, odstranění inline `onclick` v `editFeed`, omezení přikládání `Bearer` tokenu jen na same-origin requesty + deduplikace 401 promptu, limit `MAX_CONTENT_LENGTH=12 MB` a HTTP bezpečnostní hlavičky (`CSP`, `X-Frame-Options`, `X-Content-Type-Options`).
+- **`net_safety.py` (nový):** Centralizovaná SSRF ochrana (`ip.is_global` + `ipv4_mapped`, blokuje i CGNAT `100.64.0.0/10`), bezpečné stahování s re-validací redirectů a byte limity (využíváno v `rss_scraper`, `article_writer`, `feeds_api`, `wp_api`), kontrola obrázkových magic bytes při uploadu a sdílený HTTP keep-alive `requests.Session`.
+- **`youtube_embed.py`:** Gutenberg-aware vkládání embed bloků (nikdy neroztrhne `<!-- wp:paragraph -->` / `<!-- wp:heading -->`), rozšíření whitelistu oficiálních kanálů a podpora teaserů.
+- **`gamefo-push-notifications.php` (v1.4.0):** Oprava race condition při REST publikaci EN článků (odeslání přes `rest_after_insert_post` s prioritou 25 po přiřazení jazyka Polylangem a `featured_media`, pro WP Admin async WP-Cron fallback), per-IP rate limit, striktní regex na Expo tokeny, MySQL 8 kompatibilní migrace, atomický upsert, maskované heslo v adminu a 48h expirace pending receipts.
+- **`gamefo-polylang-rest.php` (v1.4.0) & `gamefo-app-views.php` (v1.2.0):** Podpora `?lang=cs|en` pro `/wp/v2/posts` a `/wp/v2/tags`, object-level capability kontroly (`edit_post`/`read_post`), atomický SQL inkrement view counteru + per-IP 60s rate limit.
+- **`logger.py`:** Rozšířené maskování citlivých údajů (JSON `"access_token"`/`"api_key"`, Meta `EAA...`, WP application passwords s mezerami, Base64 `Bearer`), volitelný `RotatingFileHandler`.
+
+### Provozní opravy a 10 vylepšení
+1. **Migrace `venv` na Python 3.14.7 + OpenSSL 3.6.3 + `requests 2.34.2`:** Odstranění EOL Python 3.9.6, LibreSSL `NotOpenSSLWarning` a CVE-2024-35195 / CVE-2024-47081.
+2. **Úklid `social_posts` a dry-run ochrana:** `social_poster.py` v `SOCIAL_DRY_RUN=true` nezapisuje falešné `dry-run` řádky ani `_slot_*` do SQLite a `publish_pipeline.py` negeneruje zbytečné FB PNG obrázky; odstraněny mrtvé Threads větve a opraven X vážený limit 280 znaků.
+3. **RSS `content_text` 403 fallback (`rss_scraper.py` + `auto_publish.py`):** Při HTTP 403 ze zdroje (GameSpot / Pure Xbox) a selhání alternativních URL lze jako záchranu využít plný text z RSS feedu (>= 250 znaků); přidán SSRF allowlist zdrojů z RSS.
+4. **Automatická retence `output/` + rotace logů:** `file_manager.cleanup_old_outputs(OUTPUT_RETENTION_DAYS=30)` a rotace `logs/autopublish.log` nad 5 MB při startu `auto_publish.py`.
+5. **Cost & Feed Health panel v dashboardu (`decisions.py` + `decisions.js` + `dashboard.html`):** Nový endpoint `/api/decisions/health-costs` (7d/30d náklady, rozpad `short_news` vs analýza, top blokované domény, přehled auto-vypnutých feedů) + widget v sidebaru i v záložce TRENDY.
+6. **Self-healing RSS feedů (`feed_manager.py` + `feeds_api.py`):** Reaktivace feedu automaticky čistí `auto_disabled` i `consecutive_failures` v `feed_health`; přidán endpoint `POST /api/feeds/<id>/test-restore` (tlačítko v dashboardu) a týdenní automatický probe `probe_auto_disabled_feeds()`.
+7. **Deterministická QA brána po generování (`article_postprocess.py` + `article_writer.py`):** Automatická oprava cyrilicových homoglyfů v latinských slovech, ořez `meta_description` na <= 160 znaků, čištění uniklých meta štítků, idempotentní `blockquote`/`hr` a oprava `<embed>` v sanitizeru.
+8. **Chytřejší SEO focus keyword + jediný IGDB dotaz (`igdb_client.py` + `publish_pipeline.py`):** `fetch_game_media()` stáhne featured obrázek i screenshoty jedním dotazem; `resolve_focus_keyword` zachovává plné 4–5slovné názvy her i pořadové číslice (`GTA 6`, `Resident Evil 9`).
+9. **E-mailový fallback alertů + detekce 2 prázdných běhů (`telegram_alert.py` + `auto_publish.py`):** Při výpadku/absenci Telegramu odešle alert přes SMTP; upozorní na 2 po sobě jdoucí běhy bez publikace i na selhání CZ publishe (bez spálení historie).
+10. **Databázové indexy + spolehlivost (`database.py`, `wp_publisher.py`, `brand_logos.py`, `short_news_format.py`, `manual_article.py`, `backfill_*.py`, `dayreel.py`, `run_with_vpn.py`):** 4 nové SQLite indexy, `timeout=15s`, `busy_timeout=15000`, zotavení po timeoutu v `create_draft`, přesnější `resolve_brand_logo_strict`, oprava apostrofů v české typografii, `--dry-run` ochrana v `backfill_featured.py`, ochrana `ArticleReel` narací při `dayreel.py` cleanupu a kontrola `.publish.lock` před odpojením NordVPN.
+
+- Testy: +56 nových regresních testů (`tests/test_review_v12.py`), celkem **485** (všechny procházejí na Python 3.14.7 bez varování).
+
+## 2026-11-21 — 1.1 — Krátké novinky GAMEfo
+
+- Běžné zprávy z automatu i ručního zadání mají vlastní redakční pravidla. Titulek pojmenuje událost a konkrétní detail, následuje perex a 2–4 odstavce, celkem přibližně 150–300 slov. Anglická lokalizace přebírá stejný formát. Volby `medium` a `long`, recenze, preview a tematické rozbory dál používají analytické zadání.
+- Při práci s proměnlivými údaji má autor vycházet ze stažených podkladů a vynechat nepodložené informace. Pokud je u zdroje dostupné datum vydání, dostane ho spolu s textem. Český výstup prochází úpravou typografie.
+- Krátké novinky neobsahují automatické interní odkazy ani veřejný výpis podkladů. U zpráv o traileru lze pod perex vložit jednu URL videa ze zdroje po ověření názvu a oficiálního kanálu PlayStation, Xbox nebo Nintendo of America. Videa se do krátkých novinek zpětně nedoplňují.
+- Dashboard ukládá s vygenerovanými články také jejich titulky a formát pro opětovné otevření a vytvoření konceptu.
+
+## 2026-11-03 — Neherní témata se nepublikují
+
+Běh ve 13:00 (`20261103_130002`) publikoval článek o hacku kryptoburzy Binance. PC Gamer o něm psal ve své sekci o bezpečnosti, analýza téma vrátila jako kandidáta č. 1 (viralita 55, `game_name` N/A) a nic dalšího v pipeline vazbu na hry nekontroluje. Článek uživatel smazal, náhradou ručně vyšel kandidát č. 2 (South of Midnight).
+
+- **`topic_relevance.py`** (nový) — kandidát před dedupem projde samostatnou otázkou na Haiku 5.5 (`config.DEDUP_MODEL`): úvaha jednou větou, pak `VÝROK: HERNÍ / NEHERNÍ`. Herní = hra, studio, vydavatel, platforma/obchod, herní hardware, byznys herního průmyslu, esport, adaptace hry, hack herní služby. Neherní = kryptoměny, finance neherních firem, obecná kyberbezpečnost, technologie a AI, filmy a seriály ne podle hry, politika. Při nejistotě, chybě API nebo chybějícím výroku se téma pustí (fail-open).
+- Líný generátor jako LLM dedup: kontroluje se jen kandidát, na kterého běh dojde, typicky jeden za běh. Měřeno: ~470 tokenů vstupu, ~90 výstupu, **~$0,0001 za kontrolu**.
+- **`auto_publish._pick_topics`** — řetězí `topic_relevance.iter_gaming_topics` → `topic_dedup.iter_llm_unique_topics`. Vyřazené téma se loguje do `publish_log` jako `skipped` s `reason=non_gaming` a zdůvodněním modelu (`relevance_reason`), běh pokračuje dalším kandidátem.
+- **Proč ne pravidlo v promptu analýzy** (zkoušeno a zamítnuto na článcích z běhu `20261103_130002`): Haiku 5.5 při vynuceném `tool_choice` nepřemýšlí. Pravidlo „vynech neherní témata“ v promptu rozbilo výstup, místo 5 kandidátů vrátil 4 z 5 běhů jediné téma „Binance – NEHERNÍ, přeskočeno“ (dřív 5 témat v 74 z 80 běhů). Povinné pole `gaming_link` ve schématu analýzu zkracovalo na 2 témata (2 ze 6 běhů) a model jím Binance jednou označil jako `hra`. Prompt analýzy proto zůstává beze změny.
+- Ostrý test samostatné kontroly: 9/9 správně (Binance, film Godzilla, akcie Nvidie → neherní; itch.io, South of Midnight, film Resident Evil, únik dat PSN, odchod Helen Chiang, ceny RAM a konzolí → herní). Binance, itch.io a PSN po 5 opakováních stabilně.
+- Testy: 3 integrační přes skutečné `_pick_topics` (regrese Binance, lenost kontroly, běh jen s neherními tématy) — na starém kódu všechny padají; 11 jednotkových na parsování výroku a fail-open (`tests/test_topic_relevance.py`); `conftest` kontrolu v testech podvrhuje (žádná živá volání). Celkem **401**.
+- Textový fallback analýzy (`analyze_gaming_articles`) jde stejnou cestou, kontrola platí i pro něj. `manual_article.py` ji nemá — téma tam zadává člověk.
+
 ## 2026-10-08 — Analýza, dedup a dayreel na Haiku 5.5
 
 Haiku 5.5 (`claude-haiku-5-5`) stojí $0,10 / $0,50 za MTok (prompt do 100K tokenů), Haiku 4.5 stálo $1 / $5. Nový model ale odmítá nedefaultní `temperature` (HTTP 400) a ve výchozím stavu přemýšlí: odpověď začíná blokem `thinking` a přemýšlení se počítá do `max_tokens`.

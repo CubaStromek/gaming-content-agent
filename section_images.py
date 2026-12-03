@@ -7,10 +7,10 @@ Před stažením z IGDB nejdřív hledá existující obrázky ve WP Media Libra
 podle názvu hry — šetří IGDB volání i WP storage.
 """
 
+import html as html_module
 import json
 import re
 import requests
-import config
 import igdb_client
 import wp_publisher
 from logger import setup_logger
@@ -28,28 +28,50 @@ def _slugify(text):
 def find_screenshots_by_filename(game_name, max_count=5):
     """
     Dedup č. 1: hledá screenshoty podle deterministického filename slugu
-    `<slug>-screenshot-N.jpg` (1..max_count). Robustní vůči přepsanému/chybějícímu titulku.
-    Vrací list (media_id, source_url) v pořadí 1..N. Prázdný list = nenalezeno.
-    (WP timeout je polknutý uvnitř _find_existing_media — projeví se jako prázdný list.
-    Detekce nedostupnosti WP je řešená v navazujícím find_existing_screenshots.)
+    `<slug>-screenshot-N.jpg` jedním batch GETem (místo 5 sekvenčních volání).
+    Vrací list (media_id, source_url) seřazený podle indexu 1..N, nebo None
+    při nedostupnosti WP (timeout / connection error).
     """
     slug = _slugify(game_name)
-    matched = []
-    for i in range(1, max_count + 1):
-        fname = f"{slug}-screenshot-{i}.jpg"
-        mid, src = wp_publisher._find_existing_media(fname)
-        if mid and src:
-            matched.append((mid, src))
-        else:
-            break  # mezera v sérii — další indexy nemá smysl zkoušet
-    return matched
+    prefix = f"{slug}-screenshot-"
+    try:
+        resp = requests.get(
+            wp_publisher._api_url('media'),
+            headers=wp_publisher._auth_headers(),
+            params={'search': f"{slug}-screenshot", 'per_page': 20, 'media_type': 'image'},
+            timeout=10,
+        )
+        if resp.status_code == 403:
+            log.warning("WP media search HTTP 403 pro '%s' — přeskakuji uploady", game_name)
+            return None
+        if resp.status_code != 200:
+            return []
+        by_idx = {}
+        pat = re.compile(rf'^{re.escape(prefix)}(\d+)(?:-\d+)?(?:\.[a-z0-9]+)?$', re.I)
+        for item in resp.json():
+            slug_val = (item.get('slug') or '').lower()
+            src = item.get('source_url') or ''
+            src_base = src.rsplit('/', 1)[-1].lower() if src else ''
+            m = pat.match(slug_val) or pat.match(src_base)
+            if m and src:
+                idx = int(m.group(1))
+                if 1 <= idx <= max_count and idx not in by_idx:
+                    by_idx[idx] = (item['id'], src)
+        return [by_idx[i] for i in sorted(by_idx)]
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+        log.warning("WP media search (%s) pro '%s' — WP nedostupný, přeskakuji screenshoty",
+                    type(exc).__name__, game_name)
+        return None
+    except Exception as e:
+        log.warning("find_screenshots_by_filename selhal pro '%s': %s", game_name, e)
+        return []
 
 
 def find_existing_screenshots(game_name, min_count=3, max_count=5):
     """
     Dedup č. 2 (fallback): hledá obrázky podle title equals game_name přes WP search.
     Vrací list of (media_id, source_url), nebo prázdný list.
-    Vrací None pokud WP není dostupný (timeout/connection error).
+    Vrací None pokud WP není dostupný (timeout / connection error / 403).
     """
     try:
         resp = requests.get(
@@ -57,22 +79,26 @@ def find_existing_screenshots(game_name, min_count=3, max_count=5):
             headers=wp_publisher._auth_headers(),
             params={
                 'search': game_name,
-                'per_page': 50,  # dost prostoru pro exact-title filtr
+                'per_page': 50,
                 'media_type': 'image',
                 'orderby': 'date',
                 'order': 'desc',
             },
             timeout=10,
         )
+        if resp.status_code == 403:
+            log.warning("WP media search HTTP 403 pro '%s' — přeskakuji uploady", game_name)
+            return None
         if resp.status_code != 200:
             return []
 
         results = resp.json()
-        # Filtruj jen obrázky, jejichž title skutečně odpovídá hře
+        # Filtruj jen obrázky, jejichž unescaped title skutečně odpovídá hře
         game_lower = game_name.lower().strip()
         matched = []
         for item in results:
-            title = item.get('title', {}).get('rendered', '').lower().strip()
+            rendered = item.get('title', {}).get('rendered', '')
+            title = html_module.unescape(rendered).lower().strip()
             if title == game_lower:
                 src = item.get('source_url', '')
                 if src:
@@ -84,20 +110,20 @@ def find_existing_screenshots(game_name, min_count=3, max_count=5):
 
         return []
 
-    except requests.exceptions.Timeout:
-        log.warning("WP media search timeout pro '%s' — WP nedostupný, přeskakuji upload screenshotů", game_name)
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+        log.warning("WP media search (%s) pro '%s' — WP nedostupný, přeskakuji upload screenshotů",
+                    type(exc).__name__, game_name)
         return None  # None = WP nedostupný, nespouštět upload
     except Exception as e:
         log.warning("WP media search error pro '%s': %s", game_name, e)
         return []
 
 
-
-def get_or_fetch_screenshots(game_name, max_count=5):
+def get_or_fetch_screenshots(game_name, max_count=5, preloaded_urls=None):
     """
     Hlavní entry point pro Story Mode screenshoty.
     1. Hledá existující ve WP Media Library (žádný upload)
-    2. Fallback: stáhne z IGDB a uploadne do WP
+    2. Fallback: stáhne z IGDB (nebo použije `preloaded_urls`) a uploadne do WP
 
     Vrací JSON string pro WP meta, nebo None.
     """
@@ -106,6 +132,8 @@ def get_or_fetch_screenshots(game_name, max_count=5):
 
     # 1a. Filename-based dedup (deterministický slug — robustní vůči přepsaným titulkům)
     by_filename = find_screenshots_by_filename(game_name, max_count=max_count)
+    if by_filename is None:
+        return None
     if len(by_filename) >= 3:
         log.info("Screenshoty pro Story Mode: %d z WP cache (filename dedup)", len(by_filename))
         return build_section_images_meta(by_filename)
@@ -119,7 +147,7 @@ def get_or_fetch_screenshots(game_name, max_count=5):
         return build_section_images_meta(existing)
 
     # 2. Fallback stažení: IGDB → upload
-    urls = igdb_client.fetch_screenshots(game_name, max_count=max_count)
+    urls = preloaded_urls if preloaded_urls is not None else igdb_client.fetch_screenshots(game_name, max_count=max_count)
     if not urls:
         return None
 
@@ -128,8 +156,6 @@ def get_or_fetch_screenshots(game_name, max_count=5):
     total = len(urls)
     for i, sc_url in enumerate(urls, 1):
         fname = f"{slug}-screenshot-{i}.jpg"
-        # Per-image unique alt — zabráni keyword stuffing patternu,
-        # kdy by všechny screenshoty stejné hry měly identický alt.
         alt = f"{game_name} — screenshot {i} of {total}"
         sc_id, sc_src, sc_err = wp_publisher.upload_media(
             sc_url,
@@ -141,9 +167,10 @@ def get_or_fetch_screenshots(game_name, max_count=5):
             uploaded.append((sc_id, sc_src))
         else:
             log.warning("Screenshot upload selhal: %s", sc_err)
-            if "timeout" in (sc_err or "").lower():
-                log.warning("WP upload timeout — přerušuji sérii uploadů pro '%s'", game_name)
-                break  # Při timeoutu neopakovat další pokusy — prevence Fail2Ban banu
+            err_low = (sc_err or "").lower()
+            if any(tok in err_low for tok in ("timeout", "connection", "cannot connect", "error 403")):
+                log.warning("WP upload výpadek (%s) — přerušuji sérii uploadů pro '%s'", sc_err, game_name)
+                break  # Prevence Fail2Ban banu při výpadku WP/VPN
 
     if not uploaded:
         return None

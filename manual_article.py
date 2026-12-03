@@ -22,14 +22,15 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 import config
 import article_writer
 import publish_pipeline
-from models import SUBCATEGORY_IDS
+import wp_publisher
+from models import SUBCATEGORY_IDS, VALID_STATUS_TAGS
 from logger import setup_logger
 
 log = setup_logger('manual_article')
 
 
 def publish_manual_article(topic_name, game_name, source_urls, title=None,
-                           seo_keywords=None, status_tag='news', length='long',
+                           seo_keywords=None, status_tag='news', length=None,
                            category=None):
     """
     Generuje a publikuje článek na základě ručně zadaného tématu.
@@ -68,12 +69,25 @@ def publish_manual_article(topic_name, game_name, source_urls, title=None,
         log.error("Žádné zdrojové URL")
         return None
 
-    # 1. Stažení zdrojových článků (+ filtrování nefunkčních URL)
+    # 1. Pre-flight dostupnost WP PŘED stahováním a drahým generováním
+    if not wp_publisher.check_wp_available():
+        log.error("WordPress (gamefo.cz) je nedostupný — končím ještě před generováním (nulová útrata).")
+        return None
+
+    # Normalizace status tagu
+    status_tag = (status_tag or 'news').strip().lower()
+    if status_tag not in VALID_STATUS_TAGS:
+        log.warning("Neznámý status_tag '%s', používám 'news'", status_tag)
+        status_tag = 'news'
+
+    # 2. Stažení zdrojových článků (+ filtrování nefunkčních URL)
     log.info("Stahuji zdrojové články...")
+    attempted_urls = source_urls[:5]  # max 5 zdrojů
     source_texts = []
     valid_source_urls = []
-    for url in source_urls[:5]:  # max 5 zdrojů
-        text = article_writer.scrape_full_article(url)
+    video_ids = []
+    for url in attempted_urls:
+        text = article_writer.scrape_full_article(url, video_ids)
         if not text.startswith('[Chyba'):
             source_texts.append(text)
             valid_source_urls.append(url)
@@ -86,7 +100,7 @@ def publish_manual_article(topic_name, game_name, source_urls, title=None,
         log.error("Žádné zdrojové texty se nepodařilo stáhnout")
         return None
 
-    log.info("Staženo %d/%d zdrojů", len(source_texts), len(source_urls))
+    log.info("Staženo %d/%d zdrojů", len(source_texts), len(attempted_urls))
 
     # 2. Sestavení topic dict (kompatibilní s article_writer.write_article)
     topic = {
@@ -96,6 +110,7 @@ def publish_manual_article(topic_name, game_name, source_urls, title=None,
         'context': '',
         'seo_keywords': ', '.join(seo_keywords) if seo_keywords else '',
         'sources': source_urls,
+        'source_video_ids': video_ids,
         'game_name': game_name,
         'status_tag': status_tag,
         'virality_score': 0,
@@ -104,6 +119,7 @@ def publish_manual_article(topic_name, game_name, source_urls, title=None,
         topic['subcategory'] = category
 
     # 3. Generování článku (CZ + EN)
+    length = length or article_writer.default_article_length(status_tag, feature_length='long')
     log.info("Generuji článek přes Claude AI (délka: %s)...", length)
     article = article_writer.write_article(topic, source_texts, length=length)
     if 'error' in article:
@@ -135,7 +151,6 @@ def publish_manual_article(topic_name, game_name, source_urls, title=None,
 
     cs_result = result['cs_result']
     en_result = result['en_result']
-    en_title = result['en_title']
     social_results = result['social_results']
 
     # 5. Výstup
@@ -190,18 +205,21 @@ Příklady:
         """,
     )
     parser.add_argument('--topic', required=True, help='Popis tématu článku')
-    parser.add_argument('--game-name', default=None, help='Název hry (default: stejný jako topic)')
+    parser.add_argument('--game-name', default=None, help='Název konkrétní hry pro IGDB/YouTube (default: N/A — bez konkrétní hry)')
     parser.add_argument('--title', default=None, help='Vlastní CZ titulek (jinak vygeneruje Claude)')
     parser.add_argument('--sources', required=True, help='Zdrojové URL oddělené čárkou')
     parser.add_argument('--seo-keywords', default=None, help='SEO klíčová slova oddělená čárkou')
-    parser.add_argument('--status-tag', default='news', help='Status tag: news, update, leak, critical, success, indie, review, trailer, rumor, info, finance, tema, preview')
+    parser.add_argument('--status-tag', default='news', choices=sorted(VALID_STATUS_TAGS),
+                        help='Status tag článku')
     parser.add_argument('--category', default=None, choices=sorted(SUBCATEGORY_IDS),
                         help='Podrubrika Zpráv (jinak vybere Claude automaticky)')
-    parser.add_argument('--length', default='long', choices=['short', 'medium', 'long'], help='Délka článku: short (800-1500), medium (2000-3500), long (5000-8000 znaků, default)')
+    parser.add_argument('--length', choices=['short', 'medium', 'long'],
+                        help='Short: novinka 150–300 slov, medium: analýza 700–1000 slov, '
+                             'long: 1200–1800 slov. Výchozí je short, pro tema/review/preview long.')
 
     args = parser.parse_args()
 
-    game_name = args.game_name or args.topic
+    game_name = (args.game_name or '').strip() or 'N/A'
     source_urls = [u.strip() for u in args.sources.split(',') if u.strip()]
     seo_keywords = [k.strip() for k in args.seo_keywords.split(',') if k.strip()] if args.seo_keywords else None
 

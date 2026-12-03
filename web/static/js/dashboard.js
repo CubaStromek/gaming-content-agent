@@ -19,19 +19,28 @@
             btn.innerHTML = 'RUNNING...';
             statusDot.classList.add('running');
             statusText.textContent = 'PROCESSING';
-            output.innerHTML = '<span class="info">Spoustim agenta...</span>\\n\\n';
+            output.innerHTML = '<span class="info">Spoustim agenta...</span>\n\n';
             hideTopics();
 
             startTime = Date.now();
+            if (timerInterval) clearInterval(timerInterval);
             timerInterval = setInterval(updateTimer, 1000);
 
             outputCursor = 0;
             fetch('/start', { method: 'POST' })
                 .then(r => r.json())
                 .then(data => {
-                    if (data.status === 'started') {
+                    if (data.status === 'started' || data.status === 'already_running') {
+                        if (polling) clearInterval(polling);
                         polling = setInterval(pollOutput, 500);
+                    } else {
+                        appendLine('Chyba spusteni: ' + (data.error || data.status || 'unknown'));
+                        finish(false);
                     }
+                })
+                .catch(err => {
+                    appendLine('Chyba site pri spusteni: ' + err.message);
+                    finish(false);
                 });
         }
 
@@ -59,12 +68,17 @@
                             fetch('/history')
                                 .then(r => r.json())
                                 .then(h => {
-                                    if (h.runs.length > 0) {
+                                    if (h.runs && h.runs.length > 0) {
                                         loadTopics(h.runs[0].id);
                                     }
-                                });
+                                })
+                                .catch(() => {});
                         }
                     }
+                })
+                .catch(err => {
+                    appendLine('Chyba pollingu: ' + err.message);
+                    finish(false);
                 });
         }
 
@@ -82,35 +96,91 @@
                 html = '<span class="dim">' + html + '</span>';
             }
 
-            output.innerHTML += html + '\\n';
+            output.innerHTML += html + '\n';
             output.scrollTop = output.scrollHeight;
         }
 
         function escapeHtml(text) {
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            if (text === null || text === undefined) return '';
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }
 
+        function isSafeHttpUrl(url) {
+            if (!url || typeof url !== 'string') return false;
+            const trimmed = url.trim();
+            return /^https?:\/\//i.test(trimmed) || trimmed.startsWith('/');
+        }
+
+        const _ALLOWED_ARTICLE_TAGS = new Set([
+            'p', 'h1', 'h2', 'h3', 'h4', 'strong', 'b', 'em', 'i', 'u',
+            'ul', 'ol', 'li', 'blockquote', 'hr', 'br', 'a', 'figure',
+            'figcaption', 'img', 'code', 'pre', 'span', 'div',
+            'table', 'thead', 'tbody', 'tr', 'th', 'td'
+        ]);
+        const _DROP_SUBTREE_TAGS = new Set([
+            'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math',
+            'form', 'input', 'button', 'textarea', 'select', 'link', 'meta',
+            'base', 'template', 'noscript'
+        ]);
+        const _ALLOWED_ARTICLE_ATTRS = new Set(['href', 'src', 'alt', 'title', 'target', 'rel', 'class']);
+
         function sanitizeArticleHtml(html) {
-            // LLM-generovaný HTML článku NESMÍ jít raw do innerHTML (XSS).
-            // Klientský sanitizer: odstraní aktivní elementy a on* / javascript:
-            // atributy. DOMParser neexekuuje skripty při parsování.
+            // Striktní allowlist sanitizer pro LLM-generované HTML (obrana proti XSS).
             const doc = new DOMParser().parseFromString(html || '', 'text/html');
-            doc.querySelectorAll('script, iframe, object, embed, style, link, meta, base, form').forEach(el => el.remove());
-            doc.querySelectorAll('*').forEach(el => {
-                for (const attr of Array.from(el.attributes)) {
+
+            function cleanNode(node) {
+                if (node.nodeType === Node.COMMENT_NODE) {
+                    node.remove();
+                    return;
+                }
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+                const tag = node.tagName.toLowerCase();
+                if (_DROP_SUBTREE_TAGS.has(tag)) {
+                    node.remove();
+                    return;
+                }
+
+                // Nejdřív rekurzivně vyčisti potomky (snapshot pole kvůli mutacím)
+                for (const child of Array.from(node.childNodes)) {
+                    cleanNode(child);
+                }
+
+                if (!_ALLOWED_ARTICLE_TAGS.has(tag)) {
+                    // Neznámý neaktivní wrapper → rozbal jeho děti
+                    const parent = node.parentNode;
+                    if (parent) {
+                        while (node.firstChild) parent.insertBefore(node.firstChild, node);
+                        parent.removeChild(node);
+                    }
+                    return;
+                }
+
+                for (const attr of Array.from(node.attributes)) {
                     const name = attr.name.toLowerCase();
-                    // strip whitespace/control znaky ("java\tscript:" trik)
-                    const value = (attr.value || '').replace(/[\s\u0000-\u001f]/g, '').toLowerCase();
-                    if (name.startsWith('on')
-                        || name === 'srcdoc'
-                        || ((name === 'href' || name === 'src' || name === 'xlink:href' || name === 'formaction' || name === 'action')
-                            && (value.startsWith('javascript:') || value.startsWith('data:text/html') || value.startsWith('vbscript:')))) {
-                        el.removeAttribute(attr.name);
+                    if (!_ALLOWED_ARTICLE_ATTRS.has(name)) {
+                        node.removeAttribute(attr.name);
+                        continue;
+                    }
+                    if (name === 'href' || name === 'src') {
+                        const cleanVal = (attr.value || '').replace(/[\s\u0000-\u001f]/g, '');
+                        if (!isSafeHttpUrl(cleanVal)) {
+                            node.removeAttribute(attr.name);
+                        }
+                    } else if (name === 'target' && attr.value === '_blank') {
+                        node.setAttribute('rel', 'noopener noreferrer');
                     }
                 }
-            });
+            }
+
+            for (const child of Array.from(doc.body.childNodes)) {
+                cleanNode(child);
+            }
             return doc.body.innerHTML;
         }
 
@@ -121,8 +191,8 @@
         }
 
         function finish(success) {
-            clearInterval(polling);
-            clearInterval(timerInterval);
+            if (polling) { clearInterval(polling); polling = null; }
+            if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
 
             document.getElementById('runBtn').disabled = false;
             document.getElementById('runBtn').innerHTML = 'RUN_AGENT';
@@ -138,7 +208,7 @@
         }
 
         function clearOutput() {
-            document.getElementById('output').innerHTML = '<span class="dim">Konzole vymazana.</span>\\n\\n<span class="info">Pripraveno.</span>';
+            document.getElementById('output').innerHTML = '<span class="dim">Konzole vymazana.</span>\n\n<span class="info">Pripraveno.</span>';
             document.getElementById('statusText').textContent = 'READY';
             hideTopics();
         }
@@ -148,42 +218,60 @@
                 .then(r => r.json())
                 .then(data => {
                     const list = document.getElementById('historyList');
-                    document.getElementById('statRuns').textContent = data.runs.length;
+                    const runs = data.runs || [];
+                    document.getElementById('statRuns').textContent = runs.length;
 
-                    if (data.runs.length === 0) {
+                    if (runs.length === 0) {
                         list.innerHTML = '<div class="no-history">Zadna historie</div>';
                         return;
                     }
 
-                    list.innerHTML = data.runs.map(run => {
+                    list.innerHTML = runs.map(run => {
+                        const safeRunId = escapeHtml(run.id);
                         const badge = run.articles > 0
-                            ? `<span style="font-size:0.55rem;background:rgba(74,222,128,0.15);color:#4ade80;padding:0.1rem 0.3rem;border-radius:0.15rem;margin-left:0.4rem;">${run.articles} cl.</span>`
+                            ? `<span style="font-size:0.55rem;background:rgba(74,222,128,0.15);color:#4ade80;padding:0.1rem 0.3rem;border-radius:0.15rem;margin-left:0.4rem;">${Number(run.articles) || 0} cl.</span>`
                             : '';
                         return `
-                        <div class="history-item" onclick="window.loadRunDecisionsFromHistory ? window.loadRunDecisionsFromHistory('${run.id}') : loadRun('${run.id}')">
+                        <div class="history-item" data-run-id="${safeRunId}">
                             <div>
-                                <div class="history-date">${run.date}${badge}</div>
-                                <div class="history-time">${run.time}</div>
+                                <div class="history-date">${escapeHtml(run.date)}${badge}</div>
+                                <div class="history-time">${escapeHtml(run.time)}</div>
                             </div>
-                            <button class="history-btn" onclick="event.stopPropagation(); openModal('${run.id}')">REPORT</button>
+                            <button class="history-btn" data-run-id="${safeRunId}">REPORT</button>
                         </div>`;
                     }).join('');
 
-                    // Pri prvnim nacteni zobraz temata z posledniho runu
-                    if (!currentRunId && data.runs.length > 0) {
-                        loadTopics(data.runs[0].id);
+                    list.querySelectorAll('.history-item').forEach(el => {
+                        el.addEventListener('click', () => {
+                            const id = el.dataset.runId;
+                            if (window.loadRunDecisionsFromHistory) window.loadRunDecisionsFromHistory(id);
+                            else loadRun(id);
+                        });
+                    });
+                    list.querySelectorAll('.history-btn').forEach(btn => {
+                        btn.addEventListener('click', e => {
+                            e.stopPropagation();
+                            openModal(btn.dataset.runId);
+                        });
+                    });
+
+                    if (!currentRunId && runs.length > 0) {
+                        loadTopics(runs[0].id);
                     }
+                })
+                .catch(() => {
+                    document.getElementById('historyList').innerHTML = '<div class="no-history">Chyba nacitani</div>';
                 });
         }
 
         function loadRun(runId) {
             document.getElementById('statusText').textContent = 'LOADING...';
 
-            fetch('/history/' + runId)
+            fetch('/history/' + encodeURIComponent(runId))
                 .then(r => r.json())
                 .then(data => {
                     const output = document.getElementById('output');
-                    output.innerHTML = '<span class="dim">================== ZAZNAM: ' + runId + ' ==================</span>\\n\\n';
+                    output.innerHTML = '<span class="dim">================== ZAZNAM: ' + escapeHtml(runId) + ' ==================</span>\n\n';
 
                     if (data.report) {
                         output.innerHTML += linkifyUrls(data.report);
@@ -198,17 +286,21 @@
                     }
 
                     loadTopics(runId);
+                })
+                .catch(() => {
+                    document.getElementById('statusText').textContent = 'ERROR';
                 });
         }
 
         function openModal(runId) {
-            fetch('/history/' + runId)
+            fetch('/history/' + encodeURIComponent(runId))
                 .then(r => r.json())
                 .then(data => {
                     document.getElementById('modalTitle').textContent = 'Report: ' + runId;
                     document.getElementById('modalBody').innerHTML = linkifyUrls(data.report || 'Report nenalezen');
                     document.getElementById('modal').classList.add('active');
-                });
+                })
+                .catch(() => {});
         }
 
         function closeModal() {
@@ -219,7 +311,7 @@
 
         function loadTopics(runId) {
             currentRunId = runId;
-            fetch('/topics/' + runId)
+            fetch('/topics/' + encodeURIComponent(runId))
                 .then(r => r.json())
                 .then(data => {
                     if (data.error || !data.topics || data.topics.length === 0) {
@@ -227,7 +319,8 @@
                         return;
                     }
                     renderTopics(data.topics, runId);
-                });
+                })
+                .catch(() => hideTopics());
         }
 
         function hideTopics() {
@@ -236,17 +329,19 @@
 
         function renderTopics(topics, runId) {
             const grid = document.getElementById('topicsGrid');
+            const safeRunId = escapeHtml(runId);
             grid.innerHTML = topics.map(t => {
-                const score = t.virality_score || 0;
+                const score = Number(t.virality_score) || 0;
+                const idx = Number(t.index) || 0;
                 let badgeClass = 'virality-low';
                 if (score >= 80) badgeClass = 'virality-high';
                 else if (score >= 50) badgeClass = 'virality-med';
 
                 const sourcesCount = (t.sources || []).length;
                 const viewBtn = t.has_article
-                    ? `<button class="btn-write" style="border-color:var(--terminal-green);color:var(--terminal-green);" onclick="viewSavedArticle('${runId}', ${t.index})">VIEW_ARTICLE</button>`
+                    ? `<button class="btn-write" data-label="VIEW_ARTICLE" style="border-color:var(--terminal-green);color:var(--terminal-green);" onclick="viewSavedArticle('${safeRunId}', ${idx})">VIEW_ARTICLE</button>`
                     : '';
-                const writeBtn = `<button class="btn-write" data-label="SHORT" onclick="startWriteArticle('${runId}', ${t.index}, 'short')">SHORT</button><button class="btn-write" data-label="MEDIUM" onclick="startWriteArticle('${runId}', ${t.index}, 'medium')">MEDIUM</button>`;
+                const writeBtn = `<button class="btn-write" data-label="SHORT" onclick="startWriteArticle('${safeRunId}', ${idx}, 'short')">SHORT</button><button class="btn-write" data-label="MEDIUM" onclick="startWriteArticle('${safeRunId}', ${idx}, 'medium')">MEDIUM</button>`;
 
                 return `
                 <div class="topic-card">
@@ -266,16 +361,13 @@
         }
 
         function startWriteArticle(runId, topicIndex, length) {
-            // Set context for podcast generation
             setArticleContext(runId, topicIndex);
 
-            // Disable all write buttons
             document.querySelectorAll('.btn-write').forEach(btn => {
                 btn.disabled = true;
                 btn.textContent = 'WAIT...';
             });
 
-            // Show modal with spinner
             const modal = document.getElementById('articleModal');
             document.getElementById('articleModalTitle').textContent = 'Generuji clanek...';
             document.getElementById('articleBody').innerHTML = '<div class="generating-overlay"><div class="generating-spinner"></div><div>Stahuji zdroje a generuji clanek...</div></div>';
@@ -295,8 +387,12 @@
                     enableWriteButtons();
                     return;
                 }
-                // Poll for result
+                if (articlePolling) clearInterval(articlePolling);
                 articlePolling = setInterval(() => pollArticleOutput(), 1500);
+            })
+            .catch(err => {
+                document.getElementById('articleBody').innerHTML = '<div class="generating-overlay" style="color: var(--terminal-red);">Chyba site: ' + escapeHtml(err.message) + '</div>';
+                enableWriteButtons();
             });
         }
 
@@ -306,7 +402,7 @@
                 .then(data => {
                     if (data.running) return;
 
-                    clearInterval(articlePolling);
+                    if (articlePolling) { clearInterval(articlePolling); articlePolling = null; }
                     enableWriteButtons();
 
                     if (data.error) {
@@ -327,9 +423,13 @@
                         if (data.result.cost) meta.push(data.result.cost);
                         document.getElementById('articleMeta').textContent = meta.join(' | ');
 
-                        // Refresh topics to show VIEW button
                         if (currentRunId) loadTopics(currentRunId);
                     }
+                })
+                .catch(err => {
+                    if (articlePolling) { clearInterval(articlePolling); articlePolling = null; }
+                    enableWriteButtons();
+                    document.getElementById('articleBody').innerHTML = '<div class="generating-overlay" style="color: var(--terminal-red);">Chyba pollingu: ' + escapeHtml(err.message) + '</div>';
                 });
         }
 
@@ -341,7 +441,6 @@
         }
 
         function viewSavedArticle(runId, topicIndex) {
-            // Set context for podcast generation
             setArticleContext(runId, topicIndex);
 
             const modal = document.getElementById('articleModal');
@@ -350,11 +449,11 @@
             document.getElementById('articleMeta').textContent = 'Ulozeno na disku';
             modal.classList.add('active');
 
-            // Nacti clanek i pripadny podcast
+            const encRun = encodeURIComponent(runId);
             Promise.all([
-                fetch('/articles/' + runId + '/' + topicIndex).then(r => r.json()),
-                fetch('/podcast/' + runId + '/' + topicIndex + '/cs').then(r => r.json()).catch(() => null),
-                fetch('/podcast/' + runId + '/' + topicIndex + '/en').then(r => r.json()).catch(() => null)
+                fetch('/articles/' + encRun + '/' + topicIndex).then(r => r.json()),
+                fetch('/podcast/' + encRun + '/' + topicIndex + '/cs').then(r => r.json()).catch(() => null),
+                fetch('/podcast/' + encRun + '/' + topicIndex + '/en').then(r => r.json()).catch(() => null)
             ]).then(([articleData, podcastCs, podcastEn]) => {
                 if (articleData.error) {
                     document.getElementById('articleBody').innerHTML = '<div class="generating-overlay" style="color: var(--terminal-red);">' + escapeHtml(articleData.error) + '</div>';
@@ -364,6 +463,8 @@
                 articleResult.podcast = (podcastCs && podcastCs.script) || (podcastEn && podcastEn.script) || null;
                 currentArticleLang = 'cs';
                 showArticleTab('cs');
+            }).catch(err => {
+                document.getElementById('articleBody').innerHTML = '<div class="generating-overlay" style="color: var(--terminal-red);">Chyba nacitani: ' + escapeHtml(err.message) + '</div>';
             });
         }
 
@@ -386,6 +487,10 @@
                     }
                 } else {
                     const html = lang === 'cs' ? articleResult.cs : articleResult.en;
+                    const title = lang === 'cs'
+                        ? (articleResult.corrected_title || 'Vygenerovany clanek')
+                        : (articleResult.en_title || 'English version');
+                    document.getElementById('articleModalTitle').textContent = title;
                     document.getElementById('articleBody').innerHTML = html
                         ? sanitizeArticleHtml(html)
                         : '<div class="generating-overlay">Verze neni k dispozici</div>';
@@ -425,16 +530,18 @@
         let currentTopicIndexForPodcast = null;
         let podcastPolling = null;
         let currentTopicData = null;
+        let articleContextSeq = 0;
 
         function setArticleContext(runId, topicIndex) {
             currentRunIdForPodcast = runId;
             currentTopicIndexForPodcast = topicIndex;
+            const seq = ++articleContextSeq;
 
-            // Load topic metadata for publish log
             currentTopicData = null;
-            fetch('/topics/' + runId)
+            fetch('/topics/' + encodeURIComponent(runId))
                 .then(r => r.json())
                 .then(data => {
+                    if (seq !== articleContextSeq) return; // Starý request při rychlém přepnutí
                     if (data.topics) {
                         const t = data.topics.find(x => x.index === topicIndex);
                         if (t) {
@@ -465,7 +572,6 @@
             btn.disabled = true;
             btn.textContent = 'GENERATING...';
 
-            // Prepni na podcast tab a ukaž spinner
             switchTab('podcast');
             document.getElementById('articleBody').innerHTML = '<div class="generating-overlay"><div class="generating-spinner"></div><div>Generuji podcast script...</div></div>';
 
@@ -486,7 +592,13 @@
                     btn.textContent = 'PODCAST_SCRIPT';
                     return;
                 }
+                if (podcastPolling) clearInterval(podcastPolling);
                 podcastPolling = setInterval(() => pollPodcastOutput(), 1500);
+            })
+            .catch(err => {
+                document.getElementById('articleBody').innerHTML = '<div class="generating-overlay" style="color: var(--terminal-red);">Chyba site: ' + escapeHtml(err.message) + '</div>';
+                btn.disabled = false;
+                btn.textContent = 'PODCAST_SCRIPT';
             });
         }
 
@@ -496,7 +608,7 @@
                 .then(data => {
                     if (data.running) return;
 
-                    clearInterval(podcastPolling);
+                    if (podcastPolling) { clearInterval(podcastPolling); podcastPolling = null; }
                     const btn = document.getElementById('btnPodcast');
                     btn.disabled = false;
                     btn.textContent = 'PODCAST_SCRIPT';
@@ -517,6 +629,13 @@
                         if (data.result.cost) metaParts.push(data.result.cost);
                         meta.textContent = metaParts.join(' | ');
                     }
+                })
+                .catch(err => {
+                    if (podcastPolling) { clearInterval(podcastPolling); podcastPolling = null; }
+                    const btn = document.getElementById('btnPodcast');
+                    btn.disabled = false;
+                    btn.textContent = 'PODCAST_SCRIPT';
+                    document.getElementById('articleBody').innerHTML = '<div class="generating-overlay" style="color: var(--terminal-red);">Chyba pollingu: ' + escapeHtml(err.message) + '</div>';
                 });
         }
 
@@ -548,13 +667,17 @@
                     feedsData = data.feeds || [];
                     renderFeeds();
                     updateFeedsSummary();
-                });
+                })
+                .catch(err => showFeedsMsg('Chyba nacitani: ' + err.message, true));
         }
 
         function updateFeedsSummary() {
             const enabled = feedsData.filter(f => f.enabled).length;
+            const autoOff = feedsData.filter(f => f.auto_disabled).length;
             const total = feedsData.length;
-            document.getElementById('feedsSummary').textContent = enabled + '/' + total + ' aktivnich';
+            let txt = enabled + '/' + total + ' aktivnich';
+            if (autoOff > 0) txt += ' · ' + autoOff + ' auto-off';
+            document.getElementById('feedsSummary').textContent = txt;
         }
 
         function renderFeeds() {
@@ -567,12 +690,16 @@
                 return;
             }
 
-            // Pozor: name/url MUSÍ jít jen do textContent / atributu, NIKDY do
-            // inline onclick stringů — apostrof v názvu (např. "IGN's feed")
-            // by zlomil JS handler a otevřel XSS. Proto data-* + delegated click.
             list.innerHTML = feedsData.map(f => {
                 const langClass = f.lang === 'cs' ? 'feed-lang-cs' : 'feed-lang-en';
                 const safeId = escapeHtml(f.id);
+                const fails = (f.health && f.health.consecutive_failures) || 0;
+                const statusBadge = f.auto_disabled
+                    ? `<span class="feed-badge-autodisabled" title="${escapeHtml((f.health && f.health.last_error) || 'Auto-disabled')}">AUTO_OFF</span>`
+                    : (fails > 0 ? `<span class="feed-badge-warn" title="${escapeHtml((f.health && f.health.last_error) || '')}">⚠ ${fails}×</span>` : '');
+                const restoreBtn = (!f.enabled)
+                    ? `<button class="feed-btn feed-btn-restore feed-action-restore" data-feed-id="${safeId}">TEST</button>`
+                    : '';
                 return `
                 <div class="feed-row" id="feed-row-${safeId}">
                     <label class="feed-toggle">
@@ -580,10 +707,11 @@
                                class="feed-toggle-input" data-feed-id="${safeId}">
                         <span class="feed-toggle-slider"></span>
                     </label>
-                    <span class="feed-name">${escapeHtml(f.name)}</span>
+                    <span class="feed-name">${escapeHtml(f.name)}${statusBadge}</span>
                     <span class="feed-url" title="${escapeHtml(f.url)}">${escapeHtml(f.url)}</span>
-                    <span class="feed-lang-badge ${langClass}">${f.lang}</span>
+                    <span class="feed-lang-badge ${langClass}">${escapeHtml(f.lang)}</span>
                     <div class="feed-actions">
+                        ${restoreBtn}
                         <button class="feed-btn feed-action-edit"
                                 data-feed-id="${safeId}">EDIT</button>
                         <button class="feed-btn feed-btn-del feed-action-delete"
@@ -593,11 +721,14 @@
                 </div>`;
             }).join('');
 
-            // Delegated handlers — feedsData je trusted (přišlo z naší /api/feeds),
-            // ale vyhneme se inline JS kvůli XSS robustnosti.
             list.querySelectorAll('.feed-toggle-input').forEach(input => {
                 input.addEventListener('change', e => {
                     toggleFeed(e.currentTarget.dataset.feedId, e.currentTarget.checked);
+                });
+            });
+            list.querySelectorAll('.feed-action-restore').forEach(btn => {
+                btn.addEventListener('click', e => {
+                    testRestoreFeed(e.currentTarget.dataset.feedId, e.currentTarget);
                 });
             });
             list.querySelectorAll('.feed-action-edit').forEach(btn => {
@@ -611,8 +742,27 @@
             });
         }
 
+        function testRestoreFeed(feedId, btn) {
+            if (btn) { btn.disabled = true; btn.textContent = '...'; }
+            fetch('/api/feeds/' + encodeURIComponent(feedId) + '/test-restore', { method: 'POST' })
+                .then(r => r.json())
+                .then(data => {
+                    if (data.restored) {
+                        showFeedsMsg('Feed obnoven (' + (data.entries || 0) + ' clanku)', false);
+                        loadFeeds();
+                    } else {
+                        showFeedsMsg('Feed stale selhava: ' + (data.error || 'chyba'), true);
+                        if (btn) { btn.disabled = false; btn.textContent = 'TEST'; }
+                    }
+                })
+                .catch(err => {
+                    showFeedsMsg('Chyba testu: ' + err.message, true);
+                    if (btn) { btn.disabled = false; btn.textContent = 'TEST'; }
+                });
+        }
+
         function toggleFeed(feedId, enabled) {
-            fetch('/api/feeds/' + feedId, {
+            fetch('/api/feeds/' + encodeURIComponent(feedId), {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ enabled: enabled })
@@ -624,12 +774,17 @@
                     loadFeeds();
                     return;
                 }
-                // Update local data
                 const f = feedsData.find(f => f.id === feedId);
-                if (f) f.enabled = enabled;
+                if (f) {
+                    f.enabled = enabled;
+                    if (enabled) f.auto_disabled = false;
+                }
                 updateFeedsSummary();
-                const enabledCount = feedsData.filter(f => f.enabled).length;
-                document.getElementById('feedsCount').textContent = feedsData.length + ' feedu (' + enabledCount + ' aktivnich)';
+                renderFeeds();
+            })
+            .catch(err => {
+                showFeedsMsg('Chyba: ' + err.message, true);
+                loadFeeds();
             });
         }
 
@@ -658,29 +813,34 @@
                 document.getElementById('feedAddUrl').value = '';
                 showFeedsMsg('Feed pridan: ' + name, false);
                 loadFeeds();
-            });
+            })
+            .catch(err => showFeedsMsg('Chyba: ' + err.message, true));
         }
 
         function editFeed(feedId) {
             const f = feedsData.find(f => f.id === feedId);
             if (!f) return;
 
+            const safeId = escapeHtml(feedId);
             const row = document.getElementById('feed-row-' + feedId);
+            if (!row) return;
             row.innerHTML = `
                 <label class="feed-toggle">
                     <input type="checkbox" ${f.enabled ? 'checked' : ''} disabled>
                     <span class="feed-toggle-slider"></span>
                 </label>
-                <input class="feed-edit-input" style="min-width:100px;width:120px;" value="${escapeHtml(f.name)}" id="edit-name-${feedId}">
-                <input class="feed-edit-input" style="flex:1;min-width:150px;" value="${escapeHtml(f.url)}" id="edit-url-${feedId}">
-                <select class="feed-edit-input" style="width:55px;" id="edit-lang-${feedId}">
+                <input class="feed-edit-input" style="min-width:100px;width:120px;" value="${escapeHtml(f.name)}" id="edit-name-${safeId}">
+                <input class="feed-edit-input" style="flex:1;min-width:150px;" value="${escapeHtml(f.url)}" id="edit-url-${safeId}">
+                <select class="feed-edit-input" style="width:55px;" id="edit-lang-${safeId}">
                     <option value="en" ${f.lang === 'en' ? 'selected' : ''}>EN</option>
                     <option value="cs" ${f.lang === 'cs' ? 'selected' : ''}>CS</option>
                 </select>
                 <div class="feed-actions">
-                    <button class="feed-btn feed-btn-save" onclick="saveEdit('${feedId}')">SAVE</button>
-                    <button class="feed-btn feed-btn-cancel" onclick="renderFeeds()">CANCEL</button>
+                    <button class="feed-btn feed-btn-save">SAVE</button>
+                    <button class="feed-btn feed-btn-cancel">CANCEL</button>
                 </div>`;
+            row.querySelector('.feed-btn-save').addEventListener('click', () => saveEdit(feedId));
+            row.querySelector('.feed-btn-cancel').addEventListener('click', () => renderFeeds());
         }
 
         function saveEdit(feedId) {
@@ -693,7 +853,7 @@
                 return;
             }
 
-            fetch('/api/feeds/' + feedId, {
+            fetch('/api/feeds/' + encodeURIComponent(feedId), {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name, url, lang })
@@ -706,13 +866,14 @@
                 }
                 showFeedsMsg('Feed ulozen', false);
                 loadFeeds();
-            });
+            })
+            .catch(err => showFeedsMsg('Chyba: ' + err.message, true));
         }
 
         function deleteFeed(feedId, feedName) {
             if (!confirm('Smazat feed "' + feedName + '"?')) return;
 
-            fetch('/api/feeds/' + feedId, { method: 'DELETE' })
+            fetch('/api/feeds/' + encodeURIComponent(feedId), { method: 'DELETE' })
             .then(r => r.json())
             .then(data => {
                 if (data.error) {
@@ -721,7 +882,8 @@
                 }
                 showFeedsMsg('Feed smazan', false);
                 loadFeeds();
-            });
+            })
+            .catch(err => showFeedsMsg('Chyba: ' + err.message, true));
         }
 
         function showFeedsMsg(text, isError) {
@@ -738,7 +900,8 @@
                 .then(data => {
                     feedsData = data.feeds || [];
                     updateFeedsSummary();
-                });
+                })
+                .catch(() => {});
         });
 
         /* ===== WordPress Publishing ===== */
@@ -885,13 +1048,11 @@
             const hasBoth = articleResult && articleResult.cs && articleResult.en;
             document.getElementById('wpBtnPublishBoth').style.display = hasBoth ? '' : 'none';
 
-            // Auto-fill sources (all URLs, one per line)
+            // Z tohoto pole téma generuje veřejný seznam zdrojů.
             const sourceInput = document.getElementById('wpSourceInfo');
-            if (currentTopicData && currentTopicData.sources && currentTopicData.sources.length > 0) {
-                sourceInput.value = currentTopicData.sources.join('\\n');
-            } else {
-                sourceInput.value = '';
-            }
+            sourceInput.disabled = Boolean(articleResult && articleResult.short_news);
+            sourceInput.value = !sourceInput.disabled && currentTopicData
+                ? (currentTopicData.sources || []).join('\n') : '';
 
             // Reset result area
             const resultEl = document.getElementById('wpResult');
@@ -982,22 +1143,33 @@
             }
         }
 
+        let wpLocalObjectUrl = null;
+
         function wpShowLocalFile() {
             const fileInput = document.getElementById('wpImageFile');
             if (!fileInput.files || !fileInput.files[0]) return;
+
+            if (wpLocalObjectUrl) {
+                URL.revokeObjectURL(wpLocalObjectUrl);
+                wpLocalObjectUrl = null;
+            }
 
             wpSelectedImageUrl = null;
             wpSelectedImageAlt = '';
             document.querySelectorAll('.wp-rawg-screenshots img').forEach(i => i.classList.remove('selected'));
 
             const preview = document.getElementById('wpSelectedImage');
-            const url = URL.createObjectURL(fileInput.files[0]);
-            preview.innerHTML = '<img src="' + url + '"> '
+            wpLocalObjectUrl = URL.createObjectURL(fileInput.files[0]);
+            preview.innerHTML = '<img src="' + escapeHtml(wpLocalObjectUrl) + '"> '
                 + escapeHtml(fileInput.files[0].name)
                 + ' <span class="wp-img-remove" onclick="wpClearImage()">[x]</span>';
         }
 
         function wpClearImage() {
+            if (wpLocalObjectUrl) {
+                URL.revokeObjectURL(wpLocalObjectUrl);
+                wpLocalObjectUrl = null;
+            }
             wpSelectedImageUrl = null;
             wpSelectedImageAlt = '';
             document.getElementById('wpImageFile').value = '';
@@ -1063,13 +1235,14 @@
                     mediaId = await wpUploadImage();
                 }
 
-                // Extract title for EN — try to get from EN content h2
                 const titleCs = document.getElementById('wpTitle').value;
-                let titleEn = titleCs;
-                const tempDiv = document.createElement('div');
-                tempDiv.innerHTML = articleResult.en;
-                const enH2 = tempDiv.querySelector('h2');
-                if (enH2) titleEn = enH2.textContent;
+                let titleEn = articleResult.en_title;
+                if (!titleEn) {
+                    // Historické výstupy bez uložených metadat — DOMParser neexekuuje skripty ani onerror (XSS fix)
+                    const parsedDoc = new DOMParser().parseFromString(articleResult.en || '', 'text/html');
+                    const enHeading = parsedDoc.querySelector('h1, h2');
+                    titleEn = enHeading ? enHeading.textContent : titleCs;
+                }
 
                 const selectedCatsCs = wpGetSelectedCategories('cs');
                 const selectedCatsEn = wpGetSelectedCategories('en');
@@ -1091,6 +1264,7 @@
                         featured_media_id: mediaId,
                         score: parseInt(document.getElementById('wpScore').value) || 3,
                         source_info: document.getElementById('wpSourceInfo').value,
+                        short_news: Boolean(articleResult.short_news),
                         topic_meta: currentTopicData,
                     })
                 });
@@ -1103,8 +1277,10 @@
                     return;
                 }
 
-                let msg = 'CS draft: <a href="' + escapeHtml(data.post_cs.edit_url) + '" target="_blank">Edit</a>';
-                msg += ' | EN draft: <a href="' + escapeHtml(data.post_en.edit_url) + '" target="_blank">Edit</a>';
+                const csEditUrl = (data.post_cs && isSafeHttpUrl(data.post_cs.edit_url)) ? data.post_cs.edit_url : '#';
+                const enEditUrl = (data.post_en && isSafeHttpUrl(data.post_en.edit_url)) ? data.post_en.edit_url : '#';
+                let msg = 'CS draft: <a href="' + escapeHtml(csEditUrl) + '" target="_blank" rel="noopener noreferrer">Edit</a>';
+                msg += ' | EN draft: <a href="' + escapeHtml(enEditUrl) + '" target="_blank" rel="noopener noreferrer">Edit</a>';
                 if (data.linked) {
                     msg += ' | Polylang linked';
                 } else if (data.link_error) {

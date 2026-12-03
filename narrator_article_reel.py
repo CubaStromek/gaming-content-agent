@@ -15,7 +15,10 @@ import sys
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
+from dotenv import load_dotenv
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 NARRATION_DIR = os.path.join(BASE_DIR, "promo-video", "public", "narration")
 
 VOICE_ID = "XOgpjkYNnVH5W7ZAlLYg"  # dayreel CZ female voice
@@ -82,7 +85,7 @@ def _duration(path: str) -> float:
         r = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, check=True)
+            capture_output=True, text=True, check=True, timeout=30)
         return float(r.stdout.strip())
     except Exception as e:
         print(f"ffprobe selhal pro {path}: {e}", file=sys.stderr)

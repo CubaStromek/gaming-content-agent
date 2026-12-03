@@ -26,6 +26,24 @@ def _no_live_igdb(monkeypatch):
     monkeypatch.setattr(config, 'IGDB_CLIENT_SECRET', '', raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_live_relevance_check(monkeypatch):
+    """Kontrola herního tématu volá Haiku — v testech vždy „herní", bez API.
+
+    (tests/test_topic_relevance.py si skutečnou funkci uloží při importu.)
+    """
+    import topic_relevance
+    monkeypatch.setattr(topic_relevance, '_llm_is_gaming', lambda client, topic: (True, ''))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_alerts(monkeypatch):
+    """Testy NIKDY nesmí posílat skutečné Telegram alerty ani SMTP e-maily."""
+    import telegram_alert
+    monkeypatch.setattr(telegram_alert, 'send_alert', lambda *a, **kw: False)
+    monkeypatch.setattr(telegram_alert, '_send_email_alert', lambda *a, **kw: False)
+
+
 @pytest.fixture
 def sample_articles():
     """Sample articles for testing."""

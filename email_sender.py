@@ -9,6 +9,7 @@ import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime
+from typing import Optional
 import config
 from logger import setup_logger
 
@@ -131,18 +132,22 @@ Pro změnu nastavení uprav soubor .env
         html_body = _build_html_body(analysis, stats)
         msg.attach(MIMEText(html_body, 'html', 'utf-8'))
 
-        # Připojení k SMTP serveru — context manager zajistí quit() i při chybě
+        # Připojení k SMTP serveru — port 465 používá implicitní TLS (SMTP_SSL)
         log.info("   Připojuji se k %s:%d...", config.SMTP_HOST, config.SMTP_PORT)
-        with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
-            server.starttls(context=ssl.create_default_context())
-
-            # Přihlášení
-            log.info("   Přihlašuji se jako %s...", config.SMTP_USER)
-            server.login(config.SMTP_USER, config.SMTP_PASSWORD)
-
-            # Odeslání
-            log.info("   Odesílám email na %s...", config.EMAIL_TO)
-            server.send_message(msg)
+        ctx = ssl.create_default_context()
+        if config.SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(config.SMTP_HOST, config.SMTP_PORT, timeout=SMTP_TIMEOUT, context=ctx) as server:
+                log.info("   Přihlašuji se jako %s...", config.SMTP_USER)
+                server.login(config.SMTP_USER, config.SMTP_PASSWORD)
+                log.info("   Odesílám email na %s...", config.EMAIL_TO)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
+                server.starttls(context=ctx)
+                log.info("   Přihlašuji se jako %s...", config.SMTP_USER)
+                server.login(config.SMTP_USER, config.SMTP_PASSWORD)
+                log.info("   Odesílám email na %s...", config.EMAIL_TO)
+                server.send_message(msg)
 
         log.info("✅ Email úspěšně odeslán!")
         return True
@@ -158,7 +163,7 @@ Pro změnu nastavení uprav soubor .env
         return False
 
 
-def save_report_to_file(analysis: str, stats: dict, run_dir: str = ".") -> str:
+def save_report_to_file(analysis: str, stats: dict, run_dir: str = ".") -> Optional[str]:
     """
     Uloží report do souboru (záložní varianta)
 

@@ -5,14 +5,16 @@ Spousteno 3x denne pres launchd (8:00, 13:00, 19:00)
 """
 
 import os
+import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Zajisti spravny working directory (dulezite pro launchd)
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 import config
+import feed_manager
 import rss_scraper
 import claude_analyzer
 import article_writer
@@ -22,6 +24,7 @@ import wp_publisher
 import publish_log
 import publish_pipeline
 import topic_dedup
+import topic_relevance
 import telegram_alert
 from logger import setup_logger
 
@@ -32,17 +35,38 @@ log = setup_logger('auto_publish')
 _publish_lock = publish_pipeline.publish_lock
 _extract_excerpt = publish_pipeline.extract_excerpt
 
-# Limit na běh = kolik článků se smí VYGENEROVAT (placené volání), ne kolik
-# kandidátů se zkusí. Analyzátor vrací až 5 kandidátů seřazených podle
-# důležitosti (claude_analyzer.CANDIDATE_TOPICS); běh jde po pořadí a níže
-# seřazení slouží jako záloha — když je téma duplicitní nebo nemá ani jeden
-# stažitelný zdroj, zkusí se další (obojí je zadarmo). Dřív se seznam oříznul
-# na limit ještě před stahováním zdrojů a běh 22. 9. ve 13:00 tak skončil 0/1,
-# protože jediné vybrané téma mělo jen zdroj z GameSpotu (403).
-#
 # Jeden článek na běh; objem nese rozvrh v LaunchAgentu (com.gamefo.autopublish,
 # od 19. 8. 2026 sloty 8/13/19), ne tahle konstanta.
-MAX_TOPICS_PER_RUN = config._env_int("MAX_TOPICS_PER_RUN", 1)
+MAX_TOPICS_PER_RUN = config._env_int("MAX_TOPICS_PER_RUN", 1, min_val=1)
+
+# Min. délka RSS content_text pro použití jako záchranného zdroje při 403 (GameSpot / Pure Xbox)
+_MIN_RSS_CONTENT_FALLBACK = 250
+
+# Stop-slova při vyhledávání záložních URL v RSS
+_FALLBACK_STOPWORDS = frozenset({
+    'a', 'the', 'of', 'in', 'for', 'on', 'to', 'is', 'and', 'with', 'from', 'by', 'at', 'as',
+    'pro', 'nový', 'nová', 'nové', 'že', 'se', 'na', 'je', 'z', 'do', 'od', 'při', 'za', 'po',
+    'co', 'jak', 'bude', 'jsou', 'jako', 'ale', 'nebo', 'už', 'podle',
+})
+
+_LOG_ROTATE_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def _rotate_autopublish_log():
+    """Jednoduchá rotace logs/autopublish.log při startu (launchd redirectuje stdout do souboru)."""
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'autopublish.log')
+    try:
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > _LOG_ROTATE_MAX_BYTES:
+            # Záloha .1 (přepíše starou .1) a vyprázdnění aktuálního souboru
+            # (truncation místo rename, protože launchd drží otevřený file descriptor).
+            backup = log_path + '.1'
+            with open(log_path, 'rb') as src, open(backup, 'wb') as dst:
+                dst.write(src.read())
+            with open(log_path, 'wb'):
+                pass
+            log.info("Zrotován %s → %s", log_path, backup)
+    except OSError as e:
+        log.warning("Rotace autopublish.log selhala: %s", e)
 
 
 def _log_duplicate(dup, run_id):
@@ -56,12 +80,24 @@ def _log_duplicate(dup, run_id):
     })
 
 
+def _log_non_gaming(topic, run_id):
+    publish_log.log_decision({
+        'action': 'skipped',
+        'reason': 'non_gaming',
+        'run_id': run_id,
+        'topic': topic.get('topic', ''),
+        'score': topic.get('virality_score', 0),
+        'relevance_reason': topic.get('_relevance_reason', ''),
+    })
+
+
 def _pick_topics(articles, run_dir, run_id):
     """Etapa 1: Claude analýza → kandidáti po deduplikaci.
 
     Loguje do publish_log:
     - `proposed`: kompletní seznam témat, co Claude navrhl (decision-transparency)
     - `skipped` s reason=duplicate_topic: každé téma odfiltrované dedup, vč. detailu shody
+    - `skipped` s reason=non_gaming: téma, které kontrola `topic_relevance` vyřadila jako neherní
     Vrací líný iterátor kandidátů v pořadí důležitosti (LLM dedup proběhne, až
     si o kandidáta smyčka v `run()` řekne), nebo None pokud nelze pokračovat.
     """
@@ -132,26 +168,54 @@ def _pick_topics(articles, run_dir, run_id):
         return None
 
     log.info("Po lexikální deduplikaci: %d kandidátů", len(topics))
-    # Sémantická druhá vrstva: chytí přejmenované entity (ráno bezejmenná hra,
-    # odpoledne s oficiálním názvem), na které lexikální shoda nestačí.
+    gaming = topic_relevance.iter_gaming_topics(
+        topics, on_rejected=lambda t: _log_non_gaming(t, run_id))
     return topic_dedup.iter_llm_unique_topics(
-        topics, on_duplicate=lambda dup: _log_duplicate(dup, run_id))
+        gaming, on_duplicate=lambda dup: _log_duplicate(dup, run_id))
+
+
+def _norm_url(url: str) -> str:
+    return (url or '').strip().rstrip('/')
 
 
 def _collect_source_texts(topic, articles):
-    """Stáhne plné texty zdrojů (max 3 + fallback z RSS).
+    """Stáhne plné texty zdrojů (max 3 + fallback z RSS + RSS content_text fallback).
 
-    Vrací (texts, valid_urls, failed_sources) — failed_sources je list dictů
-    `{url, reason}` (reason = error message z scrape_full_article), pro
-    decision-transparency log.
+    Bezpečnost: pokud `articles` obsahuje URL z RSS, dovolíme primárně jen URL
+    skutečně přítomné v `articles` (obrana proti prompt-injection URL od LLM).
+
+    Vrací (texts, valid_urls, failed_sources).
     """
     topic_name = topic.get('topic', 'Neznámé')
-    source_urls_in = topic.get('sources', [])
+    raw_sources = topic.get('sources', []) or []
+
+    # Mapa RSS článků podle normalizované URL (allowlist + RSS content_text fallback)
+    articles_by_norm = {}
+    for art in (articles or []):
+        link = (art.get('link') or '').strip()
+        if link:
+            articles_by_norm[_norm_url(link)] = art
+
+    if articles_by_norm:
+        source_urls_in = []
+        for u in raw_sources:
+            u_clean = (u or '').strip()
+            if _norm_url(u_clean) in articles_by_norm:
+                source_urls_in.append(u_clean)
+            elif u_clean:
+                log.warning("Přeskakuji zdroj mimo RSS allowlist (možný halucinovaný/injected odkaz): %s",
+                            u_clean[:100])
+    else:
+        source_urls_in = [u.strip() for u in raw_sources if (u or '').strip()]
+
     source_texts = []
     valid_source_urls = []
     failed_sources = []
-    for url in source_urls_in[:3]:
-        text = article_writer.scrape_full_article(url)
+    video_ids = topic['source_video_ids'] = []
+
+    primary_urls = source_urls_in[:3]
+    for url in primary_urls:
+        text = article_writer.scrape_full_article(url, video_ids)
         if not text.startswith('[Chyba'):
             source_texts.append(text)
             valid_source_urls.append(url)
@@ -163,25 +227,32 @@ def _collect_source_texts(topic, articles):
         return source_texts, valid_source_urls, failed_sources
 
     log.warning("Všechny zdroje selhaly pro '%s', hledám alternativní URL z RSS...", topic_name)
-    topic_keywords = set(topic_name.lower().split())
-    topic_keywords -= {'a', 'the', 'of', 'in', 'for', 'on', 'to', 'is', '-', '–', 'and', 'pro',
-                       'nový', 'nová', 'nové', 'že', 'se', 'na', 'je', 'z', 'do', 'od', 'při', 'za'}
+    raw_tokens = re.findall(r'\w+', topic_name.lower())
+    topic_keywords = {w for w in raw_tokens if len(w) >= 2 and w not in _FALLBACK_STOPWORDS}
+
     # Zdroj tématu je v RSS taky, takže by se jako „alternativa" našel znovu —
-    # a hned zase selhal (typicky 403 u GameSpotu).
-    tried_urls = set(source_urls_in[:3])
+    # a hned zase selhal (typicky 403 u GameSpotu). Deduplikace přes seen_urls.
+    seen_urls = {_norm_url(u) for u in primary_urls}
     fallback_urls = []
-    for art in articles:
-        art_text = f"{art.get('title', '')} {art.get('summary', '')}".lower()
-        matches = sum(1 for kw in topic_keywords if kw in art_text)
-        if matches >= min(2, len(topic_keywords)) and art['link'] not in tried_urls:
-            fallback_urls.append(art['link'])
+    if topic_keywords:
+        min_matches = min(2, len(topic_keywords))
+        for art in (articles or []):
+            link = (art.get('link') or '').strip()
+            norm_link = _norm_url(link)
+            if not link or norm_link in seen_urls:
+                continue
+            art_text = f"{art.get('title', '')} {art.get('summary', '')}".lower()
+            matches = sum(1 for kw in topic_keywords if kw in art_text)
+            if matches >= min_matches:
+                seen_urls.add(norm_link)
+                fallback_urls.append(link)
 
     if not fallback_urls:
         log.info("Žádná další URL k tématu v RSS")
     else:
         log.info("Nalezeno %d alternativních URL, zkouším stáhnout...", len(fallback_urls))
         for url in fallback_urls[:5]:
-            text = article_writer.scrape_full_article(url)
+            text = article_writer.scrape_full_article(url, video_ids)
             if not text.startswith('[Chyba'):
                 source_texts.append(text)
                 valid_source_urls.append(url)
@@ -192,7 +263,59 @@ def _collect_source_texts(topic, articles):
                 log.warning("Fallback zdroj nedostupný: %s", url[:80])
                 failed_sources.append({'url': url, 'reason': text[:120], 'fallback': True})
 
+    if source_texts:
+        return source_texts, valid_source_urls, failed_sources
+
+    # Poslední záchrana: plný/rozšířený RSS content_text (zachraňuje GameSpot / Pure Xbox 403)
+    for url in primary_urls + fallback_urls[:3]:
+        art = articles_by_norm.get(_norm_url(url))
+        if not art:
+            continue
+        rss_body = (art.get('content_text') or '').strip()
+        if len(rss_body) >= _MIN_RSS_CONTENT_FALLBACK:
+            title_hdr = (art.get('title') or '').strip()
+            formatted = f"{title_hdr}\n\n{rss_body}" if title_hdr else rss_body
+            source_texts.append(formatted)
+            valid_source_urls.append(url)
+            log.info("Záchranný RSS content_text použit (%d znaků) pro: %s",
+                     len(rss_body), url[:80])
+            if len(source_texts) >= 2:
+                break
+
     return source_texts, valid_source_urls, failed_sources
+
+
+def _parse_run_id_dt(run_id: str):
+    """Převede run_id 'YYYYMMDD_HHMMSS' na datetime, nebo None."""
+    try:
+        return datetime.strptime(run_id, '%Y%m%d_%H%M%S')
+    except (TypeError, ValueError):
+        return None
+
+
+def _has_previous_empty_run(current_run_id: str) -> bool:
+    """True pokud bezprostředně předchozí dokončený běh (< 18 h před current_run_id)
+    také nic nepublikoval (published == 0 a aborted == 0)."""
+    cur_dt = _parse_run_id_dt(current_run_id)
+    if cur_dt is None:
+        return False
+    try:
+        recent = publish_log.query_recent_runs(limit=5)
+    except Exception:
+        return False
+
+    for r in recent:
+        rid = r.get('run_id') or ''
+        if not rid or rid >= current_run_id:
+            continue
+        prev_dt = _parse_run_id_dt(rid)
+        if prev_dt is None:
+            continue
+        if cur_dt - prev_dt > timedelta(hours=18):
+            return False
+        # Našli jsme bezprostředně předchozí běh v posledních 18 h
+        return (r.get('published', 0) == 0 and r.get('aborted', 0) == 0)
+    return False
 
 
 def run():
@@ -211,12 +334,7 @@ def run():
         log.error("WordPress neni nakonfigurovan (WP_URL, WP_USER, WP_APP_PASSWORD)")
         return
 
-    # 2. Vytvoreni output slozky
-    run_dir = file_manager.create_run_directory()
-    run_id = os.path.basename(run_dir.rstrip(os.sep))
-    log.info("Output: %s (run_id=%s)", run_dir, run_id)
-
-    # 3. Nacteni historie a stahnuti novych clanku
+    # 2. Nacteni historie a stahnuti novych clanku (bez vytvareni prazdne output slozky)
     history = article_history.load_history()
     processed_urls = article_history.get_processed_urls(history)
 
@@ -224,6 +342,11 @@ def run():
     if not articles:
         log.info("Zadne nove clanky k analyze. Koncim.")
         return
+
+    # 3. Vytvoreni output slozky az kdyz mame nove clanky
+    run_dir = file_manager.create_run_directory()
+    run_id = os.path.basename(run_dir.rstrip(os.sep))
+    log.info("Output: %s (run_id=%s)", run_dir, run_id)
 
     log.info("Stazeno %d novych clanku", len(articles))
     rss_scraper.save_articles_to_json(articles, run_dir)
@@ -233,6 +356,11 @@ def run():
     # nulová útrata za API. (Scraping je zdarma; per-téma gate níž řeší mid-run pád.)
     if not wp_publisher.check_wp_available():
         log.error("WP nedostupný před analýzou — končím běh (nulová útrata za API).")
+        publish_log.log_decision({
+            'action': 'aborted',
+            'reason': 'wp_unavailable_pre_analysis',
+            'run_id': run_id,
+        })
         telegram_alert.send_alert(
             "⚠️ <b>GAMEfo autopublish ZASTAVEN</b>\n\n"
             "WordPress (gamefo.cz) je nedostupný — běh ukončen ještě před analýzou, "
@@ -283,10 +411,7 @@ def run():
             })
             continue
 
-        # Pre-flight: WP musí být dostupný PŘED drahým generováním. Jinak bychom
-        # zaplatili Claude za článek, který nejde publikovat (spadlá VPN / Webglobe
-        # blacklist). Když je WP dole, je dole pro všechna témata → zastav celý běh
-        # a pošli alert na telefon, ať uživatel zapne VPN.
+        # Pre-flight: WP musí být dostupný PŘED drahým generováním.
         if not wp_publisher.check_wp_available():
             log.error(
                 "WP nedostupný PŘED generováním — zastavuji běh (prevence placeného "
@@ -311,7 +436,6 @@ def run():
             break
 
         # Generovani clanku (CZ + EN) — od teď placené, počítá se do limitu běhu
-        # i když selže (jinak by výpadek API pálil peníze na každém kandidátovi).
         generated_count += 1
         log.info("Generuji clanek...")
         article = article_writer.write_article(topic, source_texts)
@@ -326,6 +450,9 @@ def run():
                 'error': article['error'],
                 'failed_sources': failed_sources,
             })
+            if published_count == 0:
+                aborted_mid_run = True
+                break
             continue
 
         # Pouzij opraveny titulek pokud existuje
@@ -335,11 +462,7 @@ def run():
 
         log.info("Clanek vygenerovan (%s)", article.get('cost', '?'))
 
-        # Rychlý test dostupnosti WP před jakýmkoliv odesíláním. WP mohl spadnout
-        # až během generování (trvá ~2 min), takže preflight výš nestačí.
-        # Zastavit celý běh, ne `continue`: WP dole platí pro všechna témata a
-        # `aborted_mid_run` zabrání uložení historie — jinak by se zdroje už
-        # zaplaceného, ale nepublikovaného článku spálily na 30 dní v dedup okně.
+        # Rychlý test dostupnosti WP před jakýmkoliv odesíláním.
         if not wp_publisher.check_wp_available():
             log.error("WP nedostupný PO generování — zastavuji běh, článek '%s' "
                       "se zkusí v dalším slotu (prevence Fail2Ban)", topic_name)
@@ -350,10 +473,11 @@ def run():
                 'topic': topic_name,
                 'score': virality,
             })
+            safe_topic = telegram_alert.escape(topic_name)
             telegram_alert.send_alert(
                 "⚠️ <b>GAMEfo autopublish ZASTAVEN</b>\n\n"
                 "WordPress (gamefo.cz) přestal odpovídat <b>až po vygenerování</b> "
-                f"článku „{topic_name}“ — zaplacené generování přišlo vniveč.\n\n"
+                f"článku „{safe_topic}“ — zaplacené generování přišlo vniveč.\n\n"
                 "🔧 Nejpravděpodobnější příčina: <b>spadlá NordVPN</b> "
                 "(Starlink IP na Webglobe blacklistu).\n"
                 "➡️ Zapni VPN; téma se zkusí znovu v dalším slotu."
@@ -383,28 +507,42 @@ def run():
                 'score': virality,
                 'error': publish_err,
             })
-            continue
+            safe_topic = telegram_alert.escape(topic_name)
+            safe_err = telegram_alert.escape(str(publish_err)[:200])
+            telegram_alert.send_alert(
+                "⚠️ <b>GAMEfo autopublish: CZ publish selhal</b>\n\n"
+                f"Článek „{safe_topic}“ se nepodařilo nahrát na WordPress:\n"
+                f"<code>{safe_err}</code>\n\n"
+                "➡️ Historie nebyla spálena; téma se zkusí znovu v dalším slotu."
+            )
+            aborted_mid_run = True
+            break
 
         published_count += 1
 
-    # 8. Aktualizace historie — POUZE pokud běh nebyl přerušen výpadkem WP.
-    # Při mid-run abortu se nepublikovaná témata NESMÍ označit za zpracovaná
-    # (byla by nenávratně ztracená v 30denním dedup okně). Publikovaná témata
-    # opakované publikaci zabrání topic_dedup (čte publish_log).
+    # 8. Aktualizace historie — POUZE pokud běh nebyl přerušen výpadkem WP / API / publishe.
     if aborted_mid_run:
-        log.warning("Běh přerušen výpadkem WP — historie se neukládá, "
+        log.warning("Běh přerušen chybou — historie se neukládá, "
                     "témata se zkusí znovu v dalším slotu.")
     else:
         history = article_history.mark_as_processed(articles, history)
         history = article_history.cleanup_old_entries(history)
         article_history.save_history(history)
 
-    # 9. Shrnutí
+    # 9. Shrnutí + detekce 2 po sobě jdoucích prázdných běhů
     elapsed = (datetime.now() - start_time).total_seconds()
     log.info("=" * 60)
     if generated_count == 0 and not aborted_mid_run:
         log.warning("Nic k napsání — kandidáti byli duplicitní nebo bez stažitelných zdrojů "
                     "(zdroje zkoušeny u %d)", tried_count)
+    if published_count == 0 and not aborted_mid_run and _has_previous_empty_run(run_id):
+        log.warning("2 po sobě jdoucí běhy nepublikovaly žádný článek — posílám alert")
+        telegram_alert.send_alert(
+            "⚠️ <b>GAMEfo autopublish: 2 běhy za sebou bez publikace</b>\n\n"
+            f"Běh <code>{telegram_alert.escape(run_id)}</code> i předchozí slot "
+            f"skončily s 0 publikovanými články (vyzkoušeno kandidátů: {tried_count}).\n"
+            "➡️ Zkontroluj RSS zdroje, blokované domény (403) nebo dedup v dashboardu."
+        )
     log.info("HOTOVO! Publikovano %d/%d clanku za %.0f sekund (vyzkouseno kandidatu: %d)",
              published_count, MAX_TOPICS_PER_RUN, elapsed, tried_count)
     log.info("=" * 60)
@@ -412,6 +550,9 @@ def run():
 
 if __name__ == '__main__':
     try:
+        _rotate_autopublish_log()
+        file_manager.cleanup_old_outputs(config.OUTPUT_RETENTION_DAYS)
+        feed_manager.probe_auto_disabled_feeds()
         with _publish_lock():
             run()
     except KeyboardInterrupt:

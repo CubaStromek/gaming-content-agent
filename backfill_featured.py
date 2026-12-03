@@ -21,11 +21,12 @@ import json
 import requests
 
 import brand_logos
+import publish_pipeline
 import section_images
 import wp_publisher
 from database import get_db
 from logger import setup_logger
-from publish_pipeline import search_game_image
+from publish_pipeline import search_game_image, _first_section_media_id
 
 log = setup_logger(__name__)
 
@@ -35,28 +36,40 @@ _PLACEHOLDER_IDS = (0, brand_logos.GAMEFO_LOGO)
 
 
 def _get_post(post_id):
-    resp = requests.get(
-        wp_publisher._api_url(f'posts/{post_id}'),
-        headers=wp_publisher._auth_headers(),
-        params={'_fields': 'id,featured_media,meta,link'},
-        timeout=15,
-    )
+    try:
+        resp = requests.get(
+            wp_publisher._api_url(f'posts/{post_id}'),
+            headers=wp_publisher._auth_headers(),
+            params={'_fields': 'id,featured_media,meta,link'},
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        log.warning("GET post %s chyba sítě: %s", post_id, e)
+        return None
     if resp.status_code != 200:
         log.warning("GET post %s selhal (%d)", post_id, resp.status_code)
         return None
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        log.warning("GET post %s neplatný JSON", post_id)
+        return None
 
 
 def _update_post(post_id, payload, dry_run=False):
     if dry_run:
         log.info("[DRY RUN] update post %s: %s", post_id, payload)
         return True
-    resp = requests.post(
-        wp_publisher._api_url(f'posts/{post_id}'),
-        headers=wp_publisher._auth_headers(),
-        json=payload,
-        timeout=20,
-    )
+    try:
+        resp = requests.post(
+            wp_publisher._api_url(f'posts/{post_id}'),
+            headers=wp_publisher._auth_headers(),
+            json=payload,
+            timeout=20,
+        )
+    except requests.RequestException as e:
+        log.warning("Update post %s chyba sítě: %s", post_id, e)
+        return False
     if resp.status_code not in (200, 201):
         log.warning("Update post %s selhal (%d): %s", post_id, resp.status_code, resp.text[:200])
         return False
@@ -89,9 +102,15 @@ def heal_entry(entry, dry_run=False):
     # resolve_game_name fallback: game_name == topic znamená, že analyzer žádnou
     # reálnou hru neurčil (brand/obecné téma) — IGDB by na celou českou větu
     # vrátil nesmysl, takže screenshoty ani obrázek nezkoušíme.
-    has_real_game = bool(game_name) and game_name != entry.get('topic')
+    has_real_game = (
+        bool(game_name)
+        and game_name != entry.get('topic')
+        and not brand_logos.resolve_brand_logo_strict(game_name)
+    )
 
-    post_ids = [pid for pid in (entry.get('cs_post_id'), entry.get('en_post_id')) if pid]
+    cs_id = entry.get('cs_post_id') or entry.get('wp_post_cs')
+    en_id = entry.get('en_post_id') or entry.get('wp_post_en')
+    post_ids = [pid for pid in (cs_id, en_id) if pid]
     if not post_ids:
         return
 
@@ -119,23 +138,30 @@ def heal_entry(entry, dry_run=False):
              title, post_ids, needs_featured or 'nikoho', needs_meta or 'nikoho')
 
     # Screenshoty: existující meta z druhé jazykové verze, jinak WP cache/IGDB
+    # V dry-run režimu NIC neuploadujeme do WP Media Library!
     meta_json = existing_meta
     if not meta_json and has_real_game:
-        meta_json = section_images.get_or_fetch_screenshots(game_name)
+        if dry_run:
+            log.info("[DRY RUN] přeskočen fetch/upload screenshotů pro '%s'", game_name)
+        else:
+            meta_json = section_images.get_or_fetch_screenshots(game_name)
 
     # Featured: stejné pořadí jako resolve_featured_image
     featured = None
     if has_real_game and needs_featured:
         image_url = search_game_image(game_name)
         if image_url:
-            media_id, _, err = wp_publisher.upload_media(image_url, title=title)
-            if media_id:
-                featured = media_id
-                log.info("Game image uploadnut (ID: %d)", media_id)
+            if dry_run:
+                log.info("[DRY RUN] uploadnul bych game image: %s", image_url[:100])
             else:
-                log.warning("Upload game image selhal: %s", err)
+                media_id, _, err = wp_publisher.upload_media(image_url, title=title)
+                if media_id:
+                    featured = media_id
+                    log.info("Game image uploadnut (ID: %d)", media_id)
+                else:
+                    log.warning("Upload game image selhal: %s", err)
     if not featured and meta_json:
-        featured = json.loads(meta_json)[0].get('media_id')
+        featured = _first_section_media_id(meta_json)
         if featured:
             log.info("Featured = prvni Story Mode screenshot (ID: %d)", featured)
     if not featured:
@@ -167,8 +193,9 @@ def main():
 
     entries = _recent_published(args.limit)
     log.info("Kontroluji %d publikovaných článků (dry_run=%s)", len(entries), args.dry_run)
-    for entry in entries:
-        heal_entry(entry, dry_run=args.dry_run)
+    with publish_pipeline.publish_lock(wait=True):
+        for entry in entries:
+            heal_entry(entry, dry_run=args.dry_run)
     log.info("Hotovo.")
 
 

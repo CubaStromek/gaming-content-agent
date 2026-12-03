@@ -8,33 +8,51 @@ Proto: VPN je OFF napořád (rychlý net) a tento wrapper ji zapne jen na ~5–1
 běhu a po doběhnutí vypne. Spolehlivost requestů přes VPN řeší streaming ve writeru.
 
 Ovládání NordVPN na macOS (nemá CLI):
-  - connect:   `open -a NordVPN` + `open nordvpn://connect` (URL scheme), poll na utun
-  - disconnect: graceful quit přes Apple Event (`osascript … quit`). POZOR: z launchd
-    může narazit na Automation/TCC oprávnění — proto fail-safe Telegram alert.
-  - killall NEPOUŽÍVAT: zabije GUI, ale network extension nechá tunel osiřelý nahoře.
+  - connect:    `pkill` GUI + `open -a NordVPN` + `open nordvpn://connect`, poll na utun
+  - disconnect: `open nordvpn://disconnect` (deep link nepotřebuje TCC/Automation)
+  - killall NEPOUŽÍVAT při běžícím tunelu: zabije GUI, ale network extension nechá
+    tunel osiřelý nahoře.
 
-Respektuje ruční session: pokud VPN běžela už PŘED námi, po běhu ji nevypínáme.
+Respektuje ruční session i souběžně běžící ruční publish (kontroluje `.publish.lock`):
+pokud VPN běžela už PŘED námi nebo jiný publish proces stále drží lock, VPN nevypínáme.
 
 Použití:
   python run_with_vpn.py            # ostrý běh (connect → agent → disconnect)
   python run_with_vpn.py --dry-run  # jen otestuje connect → disconnect (bez agenta)
 """
+import fcntl
+import os
 import subprocess
 import sys
 import time
 
-import config  # noqa: F401  (načte .env mj. pro telegram_alert)
-import telegram_alert
-from logger import setup_logger
+BASE = os.path.dirname(os.path.abspath(__file__))
+os.chdir(BASE)
+
+import config  # noqa: F401, E402  (načte .env mj. pro telegram_alert)
+import publish_pipeline  # noqa: E402
+import telegram_alert  # noqa: E402
+from logger import setup_logger  # noqa: E402
 
 log = setup_logger("gaming-agent")
 
-BASE = "/Users/openclaw/AI-Projects/gaming-content-agent"
-PYTHON = f"{BASE}/venv/bin/python"
-AGENT = f"{BASE}/auto_publish.py"
-CONNECT_TIMEOUT = 300       # s — z launchd je studený start výrazně pomalejší než z terminálu
-CONNECT_RETRY_INTERVAL = 75 # s — connect deep link NEspamovat: opakovat až po pauze, jinak appku resetuje
-DISCONNECT_TIMEOUT = 90     # s — deep-link disconnect z launchd taky potřebuje rezervu
+PYTHON = os.path.join(BASE, "venv", "bin", "python")
+AGENT = os.path.join(BASE, "auto_publish.py")
+CONNECT_TIMEOUT = 300        # s — z launchd je studený start výrazně pomalejší než z terminálu
+CONNECT_RETRY_INTERVAL = 75  # s — connect deep link NEspamovat: opakovat až po pauze
+DISCONNECT_TIMEOUT = 90      # s — deep-link disconnect z launchd taky potřebuje rezervu
+AGENT_TIMEOUT = 3600         # s — pojistka proti zaseknutí celého běhu
+
+
+def _run_cmd(cmd, timeout=15):
+    try:
+        return subprocess.run(cmd, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log.warning("Příkaz %s vypršel po %ds", cmd, timeout)
+        return None
+    except Exception as e:
+        log.warning("Příkaz %s selhal: %s", cmd, e)
+        return None
 
 
 def _default_iface() -> str:
@@ -55,32 +73,27 @@ def vpn_up() -> bool:
     return _default_iface().startswith("utun")
 
 
+def _is_publish_lock_busy() -> bool:
+    """True pokud jiný publish proces (manual_article / backfill / cleanup) drží `.publish.lock`."""
+    lock_path = publish_pipeline.LOCK_FILE
+    try:
+        with open(lock_path, "a+") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                return False
+    except OSError:
+        return False
+
+
 def connect_vpn() -> bool:
-    """Spustí NordVPN a připojí. Vrací True když je tunel nahoře do CONNECT_TIMEOUT.
-
-    POZOR na zaseklou appku: když NordVPN běží dlouho (např. přes noc po ručním
-    connectu) a je odpojená, `open -a NordVPN` ji jen aktivuje a `nordvpn://connect`
-    na takovou instanci nezabere — tunel nikdy nenaskočí (přesně tak selhal běh 8:00).
-    Ověřeno reprodukcí: čerstvě spuštěná appka deep link přijme do ~15 s, zaseklá ne.
-    Proto appku nejdřív tvrdě restartujeme (kill → relaunch), ať je vždy v čistém stavu.
-
-    Restart NESMÍ jít přes `osascript … quit`: Apple Events z launchd narážejí na
-    TCC/Automation oprávnění a tiše selžou → appka se neukončí (tak selhal běh 11:00).
-    Proto `pkill`, který TCC nepotřebuje. Killujeme JEN GUI proces (cesta MacOS/NordVPN),
-    NE network extension ani helper. Při connectu je tunel vždy dole (volá se jen když
-    was_up == False), takže kill GUI nenechá osiřelý tunel.
-
-    Connect deep link posíláme JEDNOU a pak trpělivě čekáme. Spamovat ho NESMÍME:
-    další `nordvpn://connect` během probíhajícího connectu appku restartuje v půlce
-    → zacyklí se v "connecting", default route se nikdy nepřepne na utun → vpn_up()
-    pořád False → další spam (tak selhal běh 8:00 s 9s opakováním). Ověřeno: jediný
-    connect na čerstvou appku přepne route na utun do ~5 s. Opakujeme až po
-    CONNECT_RETRY_INTERVAL, jen kdyby první deep link při studeném startu spadl pod stůl.
-    """
-    # Restart appky — zaseklou běžící instanci jen aktivovat nestačí (viz docstring).
-    subprocess.run(["pkill", "-f", "NordVPN.app/Contents/MacOS/NordVPN"])
+    """Spustí NordVPN a připojí. Vrací True když je tunel nahoře do CONNECT_TIMEOUT."""
+    _run_cmd(["pkill", "-f", "NordVPN.app/Contents/MacOS/NordVPN"], timeout=15)
     time.sleep(4)  # nech proces doběhnout
-    subprocess.run(["open", "-a", "NordVPN"])
+    _run_cmd(["open", "-a", "NordVPN"], timeout=15)
     time.sleep(10)  # inicializace čerstvě spuštěné appky
     deadline = time.time() + CONNECT_TIMEOUT
     last_connect = 0.0
@@ -88,31 +101,23 @@ def connect_vpn() -> bool:
         if vpn_up():
             return True
         now = time.time()
-        # 1. connect hned (last_connect=0), pak opakovat až po dlouhé pauze — NE spamovat.
         if now - last_connect >= CONNECT_RETRY_INTERVAL:
-            subprocess.run(["open", "nordvpn://connect"])
+            _run_cmd(["open", "nordvpn://connect"], timeout=15)
             last_connect = now
         time.sleep(3)
     return vpn_up()
 
 
 def disconnect_vpn() -> bool:
-    """Odpojí tunel přes `nordvpn://disconnect` deep link. Vrací True když je tunel dole.
-
-    NE přes `osascript … quit`: Apple Events z launchd blokuje TCC (tichý no-op) — tak
-    VPN zůstávala viset i po úspěšném běhu. Deep link TCC nepotřebuje. Tunel necháváme
-    shodit network extension (graceful), proto appku NEpkillujeme — kill GUI při tunelu
-    nahoře by nechal osiřelý tunel, který už nelze ovládat.
-    """
+    """Odpojí tunel přes `nordvpn://disconnect` deep link. Vrací True když je tunel dole."""
     deadline = time.time() + DISCONNECT_TIMEOUT
     last_cmd = 0.0
     while time.time() < deadline:
         if not vpn_up():
             return True
         now = time.time()
-        # Stejně jako u connectu: poslat jednou, neopakovat dřív než po pauze.
         if now - last_cmd >= CONNECT_RETRY_INTERVAL:
-            subprocess.run(["open", "nordvpn://disconnect"])
+            _run_cmd(["open", "nordvpn://disconnect"], timeout=15)
             last_cmd = now
         time.sleep(3)
     return not vpn_up()
@@ -128,10 +133,7 @@ def main() -> int:
         log.info("🔌 Zapínám NordVPN na dobu běhu...")
         if not connect_vpn():
             log.error("VPN se nepodařilo zapnout do %ds — přeskakuji běh (žádná útrata)", CONNECT_TIMEOUT)
-            # Appka se může připojit POZDĚ (po timeoutu) → VPN by pak visela nahoře a nikdo
-            # ji nevypne (skončili jsme returnem 1). Zabijeme GUI proces; tunel je teď dole
-            # (connect neuspěl), takže žádný osiřelý tunel nehrozí.
-            subprocess.run(["pkill", "-f", "NordVPN.app/Contents/MacOS/NordVPN"])
+            _run_cmd(["pkill", "-f", "NordVPN.app/Contents/MacOS/NordVPN"], timeout=15)
             telegram_alert.send_alert(
                 "⚠️ <b>GAMEfo autopublish: VPN se nezapnula</b>\n\n"
                 "Nepodařilo se připojit NordVPN → běh přeskočen (nic se neutratilo).\n"
@@ -145,22 +147,28 @@ def main() -> int:
             log.info("🧪 --dry-run: agenta nespouštím, jen test VPN cyklu")
             rc = 0
         else:
-            rc = subprocess.run([PYTHON, AGENT]).returncode
-            log.info("Agent skončil s kódem %d", rc)
+            try:
+                rc = subprocess.run([PYTHON, AGENT], timeout=AGENT_TIMEOUT).returncode
+                log.info("Agent skončil s kódem %d", rc)
+            except subprocess.TimeoutExpired:
+                log.error("Agent překročil timeout %ds — ukončeno", AGENT_TIMEOUT)
+                rc = 124
         return rc
     finally:
         if was_up:
             log.info("🔌 VPN byla zapnutá už před během — nechávám ji zapnutou")
+        elif _is_publish_lock_busy():
+            log.info("🔌 Jiný publish proces drží .publish.lock — nechávám NordVPN zapnutou")
         else:
             log.info("🔌 Vypínám NordVPN...")
             if disconnect_vpn():
                 log.info("✅ VPN odpojena (%s) — net zase napřímo", _default_iface())
             else:
-                log.warning("VPN se nepodařilo odpojit (Automation/TCC?) — zůstává nahoře")
+                log.warning("VPN se nepodařilo odpojit (nordvpn://disconnect) — zůstává nahoře")
                 telegram_alert.send_alert(
                     "⚠️ <b>GAMEfo: VPN se po běhu nevypnula</b>\n\n"
-                    "Běh proběhl, ale NordVPN zůstala zapnutá (net bude pomalejší).\n"
-                    "➡️ Odpoj ji ručně. Možná chybí Automation oprávnění pro odpojení skriptem."
+                    "Běh proběhl, ale NordVPN zůstala zapnutá (deep link nordvpn://disconnect nezabral).\n"
+                    "➡️ Odpoj ji ručně na Mac Mini."
                 )
 
 

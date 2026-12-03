@@ -1,30 +1,28 @@
 """History routes: /history, /history/<run_id>, /topics/<run_id>."""
 
+import json
 import os
 import re
-import json
-
 from typing import Optional
 
 from flask import Blueprint
 
+from logger import setup_logger
 from web.auth import require_auth
-from web.helpers import json_response
+from web.helpers import json_response, safe_run_dir
 from article_writer import parse_topics_from_report
+
+log = setup_logger(__name__)
 
 history_bp = Blueprint('history', __name__)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUTPUT_DIR = os.path.realpath(os.path.join(BASE_DIR, 'output'))
+_NON_RUN_DIRS = frozenset({'dayreels', 'dayreel-scripts', 'fb-posts'})
 
 
 def _safe_run_dir(run_id: str) -> Optional[str]:
-    if not re.match(r'^[\w\-]+$', run_id or ''):
-        return None
-    candidate = os.path.realpath(os.path.join(OUTPUT_DIR, run_id))
-    if os.path.commonpath([candidate, OUTPUT_DIR]) != OUTPUT_DIR:
-        return None
-    return candidate
+    return safe_run_dir(run_id, OUTPUT_DIR)
 
 
 @history_bp.route('/history')
@@ -34,13 +32,19 @@ def get_history():
 
     if os.path.exists(OUTPUT_DIR):
         for folder in sorted(os.listdir(OUTPUT_DIR), reverse=True):
+            if folder in _NON_RUN_DIRS:
+                continue
             folder_path = os.path.join(OUTPUT_DIR, folder)
-            if os.path.isdir(folder_path) and re.match(r'^[\w\-]+$', folder):
+            if os.path.isdir(folder_path) and re.fullmatch(r'[A-Za-z0-9_-]+', folder):
                 try:
                     date_str = folder[:8]
                     time_str = folder[9:]
-                    formatted_date = f"{date_str[6:8]}.{date_str[4:6]}.{date_str[:4]}"
-                    formatted_time = f"{time_str[:2]}:{time_str[2:4]}"
+                    if len(date_str) == 8 and date_str.isdigit() and len(time_str) >= 4 and time_str[:4].isdigit():
+                        formatted_date = f"{date_str[6:8]}.{date_str[4:6]}.{date_str[:4]}"
+                        formatted_time = f"{time_str[:2]}:{time_str[2:4]}"
+                    else:
+                        formatted_date = folder
+                        formatted_time = ''
                     article_count = len([f for f in os.listdir(folder_path) if f.startswith('article_') and f.endswith('_cs.html')])
                     runs.append({'id': folder, 'date': formatted_date, 'time': formatted_time, 'articles': article_count})
                 except Exception:
@@ -77,7 +81,6 @@ def get_run(run_id):
         try:
             with open(articles_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            # rss_scraper.save_articles_to_json ukládá { "total_articles": N, "articles": [...], ... }
             if isinstance(data, dict):
                 result['articles_count'] = data.get('total_articles', len(data.get('articles', [])))
             elif isinstance(data, list):
@@ -123,5 +126,6 @@ def get_topics(run_id):
             })
 
         return json_response({'topics': topics_out, 'run_id': run_id})
-    except Exception as e:
-        return json_response({'error': str(e)}), 500
+    except Exception:
+        log.exception("Chyba při čtení témat pro run %s", run_id)
+        return json_response({'error': 'Failed to parse report topics'}), 500

@@ -5,22 +5,58 @@ Podporuje kategorie, tagy, featured image upload a Polylang propojení.
 """
 
 import base64
+import hashlib
 import re
+import threading
 import time
+import unicodedata
 from typing import Dict, List
 
 import requests
 import config
+import net_safety
 from logger import setup_logger
 
 log = setup_logger(__name__)
 
+_REAL_REQUESTS_GET = requests.get
+_REAL_REQUESTS_POST = requests.post
+_REAL_REQUESTS_DELETE = requests.delete
 
-# In-memory cache pro kategorie (per-language) a status tagy
+_MAX_IMAGE_DOWNLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+
+# In-memory cache pro kategorie (per-language) a status tagy (chráněno lockem)
+_cache_lock = threading.Lock()
 _categories_cache = {}
 _status_tags_cache = {'data': None, 'fetched_at': 0}
 _top_tags_cache = {'data': None, 'fetched_at': 0}
 _CACHE_TTL = 300  # 5 minut
+
+
+def _http_get(url, **kwargs):
+    if requests.get is _REAL_REQUESTS_GET:
+        return net_safety.get_http_session().get(url, **kwargs)
+    return requests.get(url, **kwargs)
+
+
+def _http_post(url, **kwargs):
+    if requests.post is _REAL_REQUESTS_POST:
+        return net_safety.get_http_session().post(url, **kwargs)
+    return requests.post(url, **kwargs)
+
+
+def _http_delete(url, **kwargs):
+    if requests.delete is _REAL_REQUESTS_DELETE:
+        return net_safety.get_http_session().delete(url, **kwargs)
+    return requests.delete(url, **kwargs)
+
+
+def _sanitize_upload_filename(filename: str) -> str:
+    """Vyčistí název souboru pro HTTP Content-Disposition hlavičku (ASCII-safe)."""
+    name = unicodedata.normalize('NFKD', filename or '')
+    name = ''.join(c for c in name if not unicodedata.combining(c))
+    name = re.sub(r'[^A-Za-z0-9._-]+', '-', name).strip('.-')
+    return name or 'media.jpg'
 
 
 def _auth_headers():
@@ -47,18 +83,11 @@ def check_wp_available(timeout=8, attempts=2, retry_delay=5):
     """
     Rychlý test dostupnosti WP REST API (jeden lehký request).
     Vrací True pokud WP odpovídá, False při timeoutu nebo connection erroru.
-    Používá se před sérií uploadů — prevence Fail2Ban banu při výpadku hostingu.
-
-    Krátký výpadek (restart PHP-FPM, přepnutí VPN, chvilkový Webglobe blip)
-    nesmí zahodit už zaplacený článek — proto `attempts` pokusů s pauzou
-    `retry_delay` mezi nimi. Opakuje se jen u timeoutu / connection erroru /
-    5xx; 4xx (401 špatné heslo, 403 Fail2Ban ban) opakováním nezmizí a další
-    request by ban jen prodloužil.
     """
     for attempt in range(1, attempts + 1):
         retryable = False
         try:
-            resp = requests.get(
+            resp = _http_get(
                 _api_url('posts'),
                 headers=_auth_headers(),
                 params={'per_page': 1},
@@ -162,16 +191,16 @@ def get_categories(force_refresh=False, lang=None):
     """
     cache_key = lang or '_all'
     now = time.time()
-    cached = _categories_cache.get(cache_key)
-    if not force_refresh and cached and cached['data'] is not None and (now - cached['fetched_at']) < _CACHE_TTL:
-        return (cached['data'], None)
+    with _cache_lock:
+        cached = _categories_cache.get(cache_key)
+        if not force_refresh and cached and cached['data'] is not None and (now - cached['fetched_at']) < _CACHE_TTL:
+            return (cached['data'], None)
 
     try:
         if lang:
-            # Polylang free: use custom gamefo endpoint for language filtering
             base = config.WP_URL.rstrip('/')
             params = {'lang': lang}
-            resp = requests.get(
+            resp = _http_get(
                 f"{base}/wp-json/gamefo/v1/categories",
                 headers=_auth_headers(),
                 params=params,
@@ -180,15 +209,12 @@ def get_categories(force_refresh=False, lang=None):
             if resp.status_code != 200:
                 return (None, f"WP API error {resp.status_code}: {resp.text[:200]}")
 
-            all_categories = resp.json()
-            # Already simplified by the custom endpoint
-            result = all_categories
+            result = resp.json()
         else:
-            # Standard WP REST API (all categories)
             all_categories = []
             page = 1
             while True:
-                resp = requests.get(
+                resp = _http_get(
                     _api_url('categories'),
                     headers=_auth_headers(),
                     params={'per_page': 100, 'page': page},
@@ -207,7 +233,6 @@ def get_categories(force_refresh=False, lang=None):
                     break
                 page += 1
 
-            # Zjednodušená struktura pro frontend
             result = []
             for cat in all_categories:
                 result.append({
@@ -218,13 +243,13 @@ def get_categories(force_refresh=False, lang=None):
                     'count': cat['count'],
                 })
 
-        # Sort: parents first, then children alphabetically
         result.sort(key=lambda c: (c['parent'], c['name']))
 
-        _categories_cache[cache_key] = {
-            'data': result,
-            'fetched_at': time.time(),
-        }
+        with _cache_lock:
+            _categories_cache[cache_key] = {
+                'data': result,
+                'fetched_at': time.time(),
+            }
 
         return (result, None)
 
@@ -242,12 +267,13 @@ def get_status_tags(force_refresh=False):
     Vrací (list, None) nebo (None, error_string).
     """
     now = time.time()
-    if not force_refresh and _status_tags_cache['data'] is not None and (now - _status_tags_cache['fetched_at']) < _CACHE_TTL:
-        return (_status_tags_cache['data'], None)
+    with _cache_lock:
+        if not force_refresh and _status_tags_cache['data'] is not None and (now - _status_tags_cache['fetched_at']) < _CACHE_TTL:
+            return (_status_tags_cache['data'], None)
 
     try:
         base = config.WP_URL.rstrip('/')
-        resp = requests.get(
+        resp = _http_get(
             f"{base}/wp-json/gamefo/v1/status-tags",
             headers=_auth_headers(),
             timeout=10,
@@ -256,8 +282,9 @@ def get_status_tags(force_refresh=False):
             return (None, f"WP API error {resp.status_code}: {resp.text[:200]}")
 
         result = resp.json()
-        _status_tags_cache['data'] = result
-        _status_tags_cache['fetched_at'] = time.time()
+        with _cache_lock:
+            _status_tags_cache['data'] = result
+            _status_tags_cache['fetched_at'] = time.time()
         return (result, None)
 
     except requests.exceptions.ConnectionError:
@@ -275,7 +302,7 @@ def _find_existing_media(filename):
     """
     try:
         search_name = (filename.rsplit('.', 1)[0] if '.' in filename else filename).lower()
-        resp = requests.get(
+        resp = _http_get(
             _api_url('media'),
             headers=_auth_headers(),
             params={'search': search_name, 'per_page': 5},
@@ -285,9 +312,6 @@ def _find_existing_media(filename):
             for item in resp.json():
                 slug = item.get('slug', '')
                 src = item.get('source_url', '')
-                # Přesná shoda — substring match ('gta' in 'gta-6-screenshot-1')
-                # dřív vracel média jiné hry jako featured image. Povolený je
-                # jen WP dedup suffix (slug-2, slug-3...).
                 src_basename = src.rsplit('/', 1)[-1].lower() if src else ''
                 slug_matches = (
                     slug == search_name
@@ -301,57 +325,72 @@ def _find_existing_media(filename):
     return (None, None)
 
 
-def upload_media(image_url, title="", custom_filename="", alt_text=""):
+def upload_media(image_url, title="", custom_filename="", alt_text="", image_bytes=None, content_type=None):
     """
-    Stáhne obrázek z URL a uploadne ho do WP media library.
+    Stáhne obrázek z URL (nebo použije předstažené `image_bytes`) a uploadne ho do WP media library.
     Pokud media se stejným filename už existuje, vrátí existující.
-
-    Args:
-        image_url: URL obrázku ke stažení
-        title: Title pro WP media (název v library, používaný pro Story Mode dedup)
-        custom_filename: Volitelný custom filename (jinak z URL)
-        alt_text: Alt text pro <img alt="..."> (pro SEO/a11y). Když není uveden,
-                  fallback na title (zachová zpětnou kompatibilitu).
-
     Vrací (media_id, source_url, None) nebo (None, None, error_string).
     """
     try:
         from urllib.parse import urlparse
 
-        # Určení názvu souboru
         if custom_filename:
-            filename = custom_filename
+            filename = _sanitize_upload_filename(custom_filename)
         else:
             path = urlparse(image_url).path
-            filename = path.split('/')[-1] if '/' in path else 'image.jpg'
-            if '.' not in filename:
-                filename = 'image.jpg'
+            raw_name = path.split('/')[-1] if '/' in path else ''
+            if raw_name and '.' in raw_name:
+                filename = _sanitize_upload_filename(raw_name)
+            else:
+                # Deterministický hash URL místo generického 'image.jpg' (zabrání falešnému dedupu)
+                url_hash = hashlib.sha256(image_url.encode('utf-8')).hexdigest()[:12]
+                filename = f"img-{url_hash}.jpg"
 
         # Dedup: zkontroluj jestli stejný soubor už v WP médiích existuje
         existing_id, existing_url = _find_existing_media(filename)
         if existing_id:
             return (existing_id, existing_url, None)
 
-        # Stáhni obrázek
-        img_resp = requests.get(image_url, timeout=15, stream=True)
-        if img_resp.status_code != 200:
-            return (None, None, f"Cannot download image: HTTP {img_resp.status_code}")
+        if image_bytes is None:
+            img_resp = _http_get(image_url, timeout=15, stream=True)
+            try:
+                if img_resp.status_code != 200:
+                    return (None, None, f"Cannot download image: HTTP {img_resp.status_code}")
 
-        content_type = img_resp.headers.get('Content-Type', 'image/jpeg')
+                raw_ctype = (img_resp.headers.get('Content-Type') or 'image/jpeg').split(';')[0].strip().lower()
+                if isinstance(img_resp, requests.Response):
+                    if not raw_ctype.startswith('image/'):
+                        return (None, None, f"Unsupported image content type: {raw_ctype}")
+                    buf = bytearray()
+                    for chunk in img_resp.iter_content(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_IMAGE_DOWNLOAD_BYTES:
+                            return (None, None, "Image exceeds 15 MB limit")
+                    image_bytes = bytes(buf)
+                else:
+                    image_bytes = img_resp.content
+                content_type = raw_ctype
+            finally:
+                if hasattr(img_resp, 'close'):
+                    img_resp.close()
+        else:
+            content_type = (content_type or 'image/jpeg').split(';')[0].strip().lower()
 
-        if '.' not in filename.split('/')[-1]:
+        if '.' not in filename:
             ext = content_type.split('/')[-1].replace('jpeg', 'jpg')
-            filename = f"image.{ext}"
+            ext = re.sub(r'[^a-z0-9]', '', ext) or 'jpg'
+            filename = f"{filename}.{ext}"
 
-        # Upload do WP
         headers = _auth_headers()
         headers['Content-Disposition'] = f'attachment; filename="{filename}"'
         headers['Content-Type'] = content_type
 
-        resp = requests.post(
+        resp = _http_post(
             _api_url('media'),
             headers=headers,
-            data=img_resp.content,
+            data=image_bytes,
             timeout=30,
         )
 
@@ -362,18 +401,12 @@ def upload_media(image_url, title="", custom_filename="", alt_text=""):
         media_id = media_data['id']
         source_url = media_data.get('source_url', '')
 
-        # Nastav title a alt_text — kritické pro budoucí dedup ve Story Mode.
-        # alt_text je oddělený od title: title = identifikátor pro dedup,
-        # alt_text = SEO/a11y popis (per-image unikátní, ne keyword spam).
-        # Při selhání rollback uploadu (smaž media), aby se neudělal "sirotek" bez title,
-        # který by se příště nedohledal a způsobil další duplikát.
         if title:
-            # Fallback: pokud volající nepředal alt_text, použij title (původní chování)
             effective_alt = alt_text.strip() if alt_text else title
             title_set = False
             for attempt in range(2):
                 try:
-                    title_resp = requests.post(
+                    title_resp = _http_post(
                         _api_url(f'media/{media_id}'),
                         headers=_auth_headers(),
                         json={'title': title, 'alt_text': effective_alt},
@@ -390,7 +423,7 @@ def upload_media(image_url, title="", custom_filename="", alt_text=""):
             if not title_set:
                 log.error("Title update selhal pro media %d ('%s') — mažu, aby vznikl konzistentní stav pro příští dedup", media_id, title)
                 try:
-                    requests.delete(
+                    _http_delete(
                         _api_url(f'media/{media_id}'),
                         headers=_auth_headers(),
                         params={'force': 'true'},
@@ -414,11 +447,12 @@ def upload_media_file(file_data, filename, content_type, caption="", alt_text=""
     Vrací (media_id, None) nebo (None, error_string).
     """
     try:
+        safe_name = _sanitize_upload_filename(filename)
         headers = _auth_headers()
-        headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+        headers['Content-Disposition'] = f'attachment; filename="{safe_name}"'
         headers['Content-Type'] = content_type
 
-        resp = requests.post(
+        resp = _http_post(
             _api_url('media'),
             headers=headers,
             data=file_data,
@@ -431,19 +465,20 @@ def upload_media_file(file_data, filename, content_type, caption="", alt_text=""
         media_data = resp.json()
         media_id = media_data['id']
 
-        # Nastav caption a alt text (separátní PATCH request)
         if caption or alt_text:
             update_data = {}
             if caption:
                 update_data['caption'] = caption
             if alt_text:
                 update_data['alt_text'] = alt_text
-            requests.post(
+            meta_resp = _http_post(
                 _api_url(f'media/{media_id}'),
                 headers=_auth_headers(),
                 json=update_data,
                 timeout=10,
             )
+            if meta_resp.status_code not in (200, 201):
+                log.warning("Caption/alt update pro media %d vrátil HTTP %d", media_id, meta_resp.status_code)
 
         return (media_id, None)
 
@@ -454,20 +489,19 @@ def upload_media_file(file_data, filename, content_type, caption="", alt_text=""
 
 
 def _slugify_tag(name: str) -> str:
-    """Přibližná replikace WP slugify — lowercase, mezery/podtržítka → dash, ne-alfanumerické pryč."""
-    s = name.strip().lower()
+    """Replikace WP sanitize_title — NFKD transliterace diakritiky, lowercase, pomlčky."""
+    s = unicodedata.normalize('NFKD', (name or '').strip())
+    s = ''.join(c for c in s if not unicodedata.combining(c)).lower()
     s = re.sub(r'[\s_]+', '-', s)
     s = re.sub(r'[^a-z0-9\-]+', '', s)
     s = re.sub(r'-+', '-', s).strip('-')
     return s
 
 
-def _resolve_tag_ids(tag_names):
+def _resolve_tag_ids(tag_names, lang=None):
     """
-    Převede seznam tag názvů na WP tag IDs.
-    Optimalizace: batch GET (`?slug=a,b,c`) místo N×search; chybějící tagy
-    pak vytvoří POSTem. Z 2N callů → 1 + M (M = počet chybějících).
-    Vrací (list_of_ids, None) nebo (None, error_string).
+    Převede seznam tag názvů na WP tag IDs (1 batch GET + M POST pro chybějící).
+    Při zadaném `lang` předává parametr do WP (podporováno v gamefo-polylang-rest v1.4+).
     """
     if not tag_names:
         return ([], None)
@@ -478,7 +512,6 @@ def _resolve_tag_ids(tag_names):
 
     headers = _auth_headers()
 
-    # Mapuj slug → display name (zachovej pořadí přes seznam slugů)
     slug_to_name: Dict[str, str] = {}
     ordered_slugs: List[str] = []
     for name in cleaned:
@@ -491,13 +524,23 @@ def _resolve_tag_ids(tag_names):
     if not ordered_slugs:
         return ([], None)
 
-    # Batch GET — WP REST API přijímá comma-separated slugs.
+    # U EN pod Polylangem mívají duplicitní tagy suffix -en — zahrň obě varianty do batch GET
+    query_slugs = list(ordered_slugs)
+    if lang == 'en':
+        for s in ordered_slugs:
+            en_s = f"{s}-en"
+            if en_s not in query_slugs:
+                query_slugs.append(en_s)
+
     found_by_slug: Dict[str, int] = {}
     try:
-        resp = requests.get(
+        params = {'slug': ','.join(query_slugs), 'per_page': 100}
+        if lang:
+            params['lang'] = lang
+        resp = _http_get(
             _api_url('tags'),
             headers=headers,
-            params={'slug': ','.join(ordered_slugs), 'per_page': 100},
+            params=params,
             timeout=15,
         )
         if resp.status_code == 200:
@@ -506,29 +549,30 @@ def _resolve_tag_ids(tag_names):
                 if slug:
                     found_by_slug[slug] = t['id']
         else:
-            log.warning("Tag batch GET vrátil HTTP %s; spadám zpět na per-tag search", resp.status_code)
+            log.warning("Tag batch GET vrátil HTTP %s; chybějící tagy zkusím založit přes POST", resp.status_code)
     except Exception:
         log.exception("Tag batch GET selhal pro slugs=%s", ordered_slugs[:5])
 
     tag_ids: List[int] = []
     for slug in ordered_slugs:
-        tag_id = found_by_slug.get(slug)
+        tag_id = (found_by_slug.get(f"{slug}-en") if lang == 'en' else None) or found_by_slug.get(slug)
         if tag_id is not None:
             tag_ids.append(tag_id)
             continue
 
-        # Tag neexistuje — vytvoř.
         try:
-            resp = requests.post(
+            payload_body = {'name': slug_to_name[slug]}
+            if lang:
+                payload_body['lang'] = lang
+            resp = _http_post(
                 _api_url('tags'),
                 headers=headers,
-                json={'name': slug_to_name[slug]},
+                json=payload_body,
                 timeout=10,
             )
             if resp.status_code in (200, 201):
                 tag_ids.append(resp.json()['id'])
             elif resp.status_code == 400:
-                # term_exists — WP vrací existující ID v `data`
                 payload = resp.json() if resp.content else {}
                 existing_id = payload.get('data', {}).get('term_id')
                 if existing_id:
@@ -547,17 +591,14 @@ def _resolve_tag_ids(tag_names):
 def get_top_tags(limit=30, force_refresh=False):
     """
     Vrátí top N tagů dle počtu článků (napříč všemi jazyky).
-    Každá položka: {'name': str, 'count': int}.
-    Cache 5 min — stačí pro jeden běh pipeline.
     """
     now = time.time()
-    if not force_refresh and _top_tags_cache['data'] is not None and (now - _top_tags_cache['fetched_at']) < _CACHE_TTL:
-        return _top_tags_cache['data'][:limit]
+    with _cache_lock:
+        if not force_refresh and _top_tags_cache['data'] is not None and (now - _top_tags_cache['fetched_at']) < _CACHE_TTL:
+            return _top_tags_cache['data'][:limit]
 
     try:
-        # WP API neumí přímo top-by-count při všech jazycích najednou,
-        # tak stáhneme 100 nejpočetnějších.
-        resp = requests.get(
+        resp = _http_get(
             _api_url('tags'),
             headers=_auth_headers(),
             params={
@@ -571,8 +612,6 @@ def get_top_tags(limit=30, force_refresh=False):
         )
         if resp.status_code != 200:
             return []
-        # Dedup podle jména (Polylang dělá CZ + EN variantu se stejným jménem)
-        # Sčítáme counts přes jazyky.
         merged = {}
         for t in resp.json():
             key = t['name'].strip().lower()
@@ -581,30 +620,44 @@ def get_top_tags(limit=30, force_refresh=False):
             else:
                 merged[key] = {'name': t['name'].strip(), 'count': t['count']}
         tags = sorted(merged.values(), key=lambda x: x['count'], reverse=True)
-        _top_tags_cache['data'] = tags
-        _top_tags_cache['fetched_at'] = now
+        with _cache_lock:
+            _top_tags_cache['data'] = tags
+            _top_tags_cache['fetched_at'] = now
         return tags[:limit]
     except Exception:
         log.exception("get_top_tags selhal")
         return []
 
 
-def _find_recent_post_by_title(title, lang=None, max_age_seconds=600):
-    """Hledá čerstvě vytvořený post s přesně stejným titulkem.
+def _normalize_title_for_match(s: str) -> str:
+    """Normalizuje WP wptexturize znaky (’→', “”„→", –—→-, …→...) pro srovnání titulků."""
+    s = (s or '').strip()
+    s = s.replace('\u2019', "'").replace('\u2018', "'").replace('\u201a', "'")
+    s = s.replace('\u201c', '"').replace('\u201d', '"').replace('\u201e', '"')
+    s = s.replace('\u2013', '-').replace('\u2014', '-').replace('\u2026', '...')
+    return ' '.join(s.split())
 
-    Používá se po timeoutu POSTu na /posts — WP request často reálně dokončí
-    (post vznikne), ale klient dostane výjimku. Bez této kontroly by se téma
-    publikovalo znovu = duplicitní článek.
-    Vrací post dict nebo None.
+
+def _find_recent_post_by_title(title, lang=None, max_age_seconds=600):
+    """Hledá čerstvě vytvořený post se stejným titulkem (odolné vůči wptexturize).
+
+    Používá se po timeoutu / connection erroru POSTu na /posts (idempotence).
     """
     try:
         import html as html_module
         from datetime import datetime, timezone
 
-        params = {'search': title, 'per_page': 5, 'status': 'publish,draft', 'orderby': 'date', 'order': 'desc'}
+        params = {
+            'search': title,
+            'per_page': 5,
+            'status': 'publish,draft',
+            'orderby': 'date',
+            'order': 'desc',
+            'context': 'edit',
+        }
         if lang:
             params['lang'] = lang
-        resp = requests.get(
+        resp = _http_get(
             _api_url('posts'),
             headers=_auth_headers(),
             params=params,
@@ -612,14 +665,17 @@ def _find_recent_post_by_title(title, lang=None, max_age_seconds=600):
         )
         if resp.status_code != 200:
             return None
+        target_norm = _normalize_title_for_match(title)
         for post in resp.json():
-            rendered = post.get('title', {}).get('rendered', '')
-            # WP entity-enkóduje titulky, porovnej normalizovaně
-            if html_module.unescape(rendered).strip() != title.strip():
+            title_obj = post.get('title') or {}
+            raw_title = title_obj.get('raw') or ''
+            rendered_title = html_module.unescape(title_obj.get('rendered', ''))
+            if (_normalize_title_for_match(raw_title) != target_norm
+                    and _normalize_title_for_match(rendered_title) != target_norm):
                 continue
             date_gmt = post.get('date_gmt')
             if date_gmt:
-                created = datetime.fromisoformat(date_gmt).replace(tzinfo=timezone.utc)
+                created = datetime.fromisoformat(date_gmt.rstrip('Z')).replace(tzinfo=timezone.utc)
                 age = (datetime.now(timezone.utc) - created).total_seconds()
                 if age > max_age_seconds:
                     continue
@@ -631,16 +687,14 @@ def _find_recent_post_by_title(title, lang=None, max_age_seconds=600):
 
 def create_draft(title, content, category_ids=None, tag_names=None, lang=None, featured_image_id=None, status_tag=None, source_info=None, status='draft', focus_keyword=None, section_images=None, meta_description=None, story_cards=None):
     """
-    Vytvoří draft post na WP.
+    Vytvoří draft/publish post na WP.
     Vrací ({id, edit_url, view_url}, None) nebo (None, error_string).
     """
     try:
-        # Resolve tagy
         tag_ids = []
         if tag_names:
-            tag_ids, _ = _resolve_tag_ids(tag_names)
+            tag_ids, _ = _resolve_tag_ids(tag_names, lang=lang)
 
-        # Převeď HTML na Gutenberg bloky (aby WP nevyžadoval "Převést na bloky")
         content = _to_gutenberg_blocks(content)
 
         post_data = {
@@ -670,42 +724,39 @@ def create_draft(title, content, category_ids=None, tag_names=None, lang=None, f
         if meta:
             post_data['meta'] = meta
 
-        # Polylang language param
         if lang:
             post_data['lang'] = lang
 
+        post = None
         try:
-            resp = requests.post(
+            resp = _http_post(
                 _api_url('posts'),
                 headers=_auth_headers(),
                 json=post_data,
                 timeout=30,
             )
-        except requests.exceptions.Timeout:
-            # Timeout ≠ post nevznikl — WP request často doběhne na serveru.
-            # Ověř, jestli post s tímto titulkem právě nevznikl (idempotence).
-            log.warning("POST /posts timeout — ověřuji, jestli post '%s' přesto nevznikl", title[:60])
+            if resp.status_code not in (200, 201):
+                return (None, f"WP API error {resp.status_code}: {resp.text[:300]}")
+            post = resp.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as net_exc:
+            # Timeout / NAT reset ≠ post nevznikl — ověř existenci titulkem.
+            # Při nalezení NEvracíme předčasně, aby se zapsala i Rank Math SEO meta.
+            log.warning("POST /posts %s — ověřuji, jestli post '%s' přesto nevznikl",
+                        type(net_exc).__name__, title[:60])
             existing = _find_recent_post_by_title(title, lang=lang)
             if existing:
-                post_id = existing['id']
-                log.info("Post po timeoutu nalezen (ID: %d) — pokračuji s ním", post_id)
-                wp_base = config.WP_URL.rstrip('/')
-                return ({
-                    'id': post_id,
-                    'edit_url': f"{wp_base}/wp-admin/post.php?post={post_id}&action=edit",
-                    'view_url': existing.get('link', f"{wp_base}/?p={post_id}"),
-                }, None)
-            return (None, "WP API timeout")
+                log.info("Post po síťové chybě nalezen (ID: %d) — doplním SEO meta a pokračuji",
+                         existing['id'])
+                post = existing
+            else:
+                if isinstance(net_exc, requests.exceptions.Timeout):
+                    return (None, "WP API timeout")
+                return (None, f"Cannot connect to {config.WP_URL}")
 
-        if resp.status_code not in (200, 201):
-            return (None, f"WP API error {resp.status_code}: {resp.text[:300]}")
-
-        post = resp.json()
         post_id = post['id']
 
-        # Debug: log sent vs assigned categories
         assigned_cats = post.get('categories', [])
-        if category_ids and set(category_ids) != set(assigned_cats):
+        if category_ids and assigned_cats and set(category_ids) != set(assigned_cats):
             log.warning("Category mismatch for post %d: sent=%s, assigned=%s, lang=%s",
                         post_id, category_ids, assigned_cats, lang)
 
@@ -718,7 +769,7 @@ def create_draft(title, content, category_ids=None, tag_names=None, lang=None, f
         if rm_meta:
             try:
                 rm_url = config.WP_URL.rstrip('/') + '/wp-json/rankmath/v1/updateMeta'
-                rm_resp = requests.post(
+                rm_resp = _http_post(
                     rm_url,
                     headers={**_auth_headers(), 'Content-Type': 'application/json'},
                     json={
@@ -737,7 +788,6 @@ def create_draft(title, content, category_ids=None, tag_names=None, lang=None, f
             except Exception as e:
                 log.warning("Rank Math meta error for post %d: %s", post_id, e)
 
-        # Sestav URLs
         wp_base = config.WP_URL.rstrip('/')
         edit_url = f"{wp_base}/wp-admin/post.php?post={post_id}&action=edit"
         view_url = post.get('link', f"{wp_base}/?p={post_id}")
@@ -756,25 +806,32 @@ def create_draft(title, content, category_ids=None, tag_names=None, lang=None, f
         return (None, f"Error creating draft: {str(e)}")
 
 
-def link_translations(post_id_cs, post_id_en):
+def link_translations(post_id_cs, post_id_en, attempts=2, retry_delay=0.5):
     """
-    Propojí CS a EN posty přes custom GameFo Polylang REST endpoint.
-    Vyžaduje mu-plugin gamefo-polylang-rest.php na WP straně.
+    Propojí CS a EN posty přes custom GameFo Polylang REST endpoint (s 1× retry na 5xx/síť).
     Vrací (True, None) nebo (None, error_string).
     """
-    try:
-        base = config.WP_URL.rstrip('/')
-        resp = requests.post(
-            f"{base}/wp-json/gamefo/v1/link-translations",
-            headers=_auth_headers(),
-            json={'cs': post_id_cs, 'en': post_id_en},
-            timeout=10,
-        )
+    base = config.WP_URL.rstrip('/')
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = _http_post(
+                f"{base}/wp-json/gamefo/v1/link-translations",
+                headers=_auth_headers(),
+                json={'cs': post_id_cs, 'en': post_id_en},
+                timeout=10,
+            )
+            if resp.status_code in (200, 201):
+                return (True, None)
+            last_err = f"Failed to link translations: {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code < 500:
+                return (None, last_err)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            last_err = f"Error linking translations: {str(e)}"
+        except Exception as e:
+            return (None, f"Error linking translations: {str(e)}")
 
-        if resp.status_code not in (200, 201):
-            return (None, f"Failed to link translations: {resp.status_code}: {resp.text[:200]}")
+        if attempt < attempts:
+            time.sleep(retry_delay)
 
-        return (True, None)
-
-    except Exception as e:
-        return (None, f"Error linking translations: {str(e)}")
+    return (None, last_err)

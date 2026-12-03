@@ -4,9 +4,12 @@ Jednorázový script: Publikace článku o dabérech Crimson Desert na gamefo.cz
 import os
 import sys
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
+os.chdir(PROJECT_ROOT)
 
 import config
+import igdb_client
 import wp_publisher
 
 ARTICLE_TITLE_CS = "Kdo dabuje postavy v Crimson Desert? Hvězdy z Cyberpunku, Baldur's Gate 3 i Final Fantasy"
@@ -149,36 +152,26 @@ def main():
     print("PUBLISHING: Crimson Desert voice actors article")
     print("=" * 60)
 
-    # 1. Hledání featured image přes RAWG
+    # 1. Hledání featured image přes IGDB
     featured_image_id = None
     try:
-        import requests
-        if config.RAWG_API_KEY:
-            resp = requests.get(
-                'https://api.rawg.io/api/games',
-                params={'key': config.RAWG_API_KEY, 'search': 'Crimson Desert', 'page_size': 1},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                results = resp.json().get('results', [])
-                if results and results[0].get('background_image'):
-                    image_url = results[0]['background_image']
-                    print(f"RAWG image found: {image_url}")
-                    media_id, _, err = wp_publisher.upload_media(image_url, title="Crimson Desert")
-                    if media_id:
-                        featured_image_id = media_id
-                        print(f"Featured image uploaded (ID: {media_id})")
-                    else:
-                        print(f"Image upload failed: {err}")
+        image_url = igdb_client.search_game_image('Crimson Desert')
+        if image_url:
+            print(f"IGDB image found: {image_url}")
+            media_id, _, err = wp_publisher.upload_media(image_url, title="Crimson Desert")
+            if media_id:
+                featured_image_id = media_id
+                print(f"Featured image uploaded (ID: {media_id})")
+            else:
+                print(f"Image upload failed: {err}")
     except Exception as e:
-        print(f"RAWG search error: {e}")
+        print(f"IGDB search error: {e}")
 
-    # 2. Publish CZ
+    # 2. Publish CZ (create_draft už konvertuje HTML na Gutenberg bloky)
     print("\nPublishing CZ version...")
-    cs_content = wp_publisher._to_gutenberg_blocks(CS_HTML.strip())
     cs_result, cs_err = wp_publisher.create_draft(
         title=ARTICLE_TITLE_CS,
-        content=cs_content,
+        content=CS_HTML.strip(),
         category_ids=[9],  # Zprávy
         tag_names=SEO_TAGS,
         lang='cs',
@@ -198,10 +191,9 @@ def main():
 
     # 3. Publish EN
     print("\nPublishing EN version...")
-    en_content = wp_publisher._to_gutenberg_blocks(EN_HTML.strip())
     en_result, en_err = wp_publisher.create_draft(
         title=ARTICLE_TITLE_EN,
-        content=en_content,
+        content=EN_HTML.strip(),
         category_ids=[12],  # News
         tag_names=SEO_TAGS,
         lang='en',

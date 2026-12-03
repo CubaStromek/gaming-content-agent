@@ -11,8 +11,10 @@ import json
 import sys
 import os
 
-# Přidej projekt do path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Přidej projektový root do path (skript je ve scripts/oneoff/)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, PROJECT_ROOT)
+os.chdir(PROJECT_ROOT)
 
 import config
 import wp_publisher
@@ -80,15 +82,13 @@ def main():
             else:
                 print("  Section images: PRÁZDNÉ")
 
-    # 2. Stáhni správné screenshoty z RAWG
+    # 2. Stáhni správné screenshoty z IGDB
     print(f"\n[2] Stahuji screenshoty z IGDB pro '{GAME_NAME}'...")
     screenshots_urls = fetch_screenshots(GAME_NAME, max_count=5)
 
     if not screenshots_urls:
-        print("  IGDB nevrátil žádné screenshoty!")
-        print("  Zkouším alternativní hledání...")
-        # Fallback: zkus 'subnautica-2' přímo
-        screenshots_urls = fetch_screenshots("Subnautica 2", max_count=5)
+        print("  IGDB nevrátil žádné screenshoty pro Subnautica 2, zkouším základní název 'Subnautica'...")
+        screenshots_urls = fetch_screenshots("Subnautica", max_count=5)
 
     if not screenshots_urls:
         print("  FATAL: Žádné screenshoty nenalezeny. Zkus ručně zadat název hry.")

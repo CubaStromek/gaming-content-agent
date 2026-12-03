@@ -156,7 +156,7 @@ def test_fallback_does_not_retry_failed_source(monkeypatch):
     ]
     scraped = []
 
-    def _scrape(url):
+    def _scrape(url, video_ids):
         scraped.append(url)
         return '[Chyba: 403 Forbidden]' if url == GAMESPOT else 'plny text'
 
@@ -169,3 +169,60 @@ def test_fallback_does_not_retry_failed_source(monkeypatch):
     assert urls == [other]
     assert texts == ['plny text']
     assert [f['url'] for f in failed] == [GAMESPOT]
+
+
+
+# --- Neherní témata (regrese 3. 11. 2026, běh 20261103_130002) ---------------
+# PC Gamer napsal o hacku kryptoburzy Binance, analýza ho vrátila jako kandidáta
+# č. 1 (game_name N/A) a vyšel článek bez vazby na hry. Kandidát č. 2 (South of
+# Midnight) zůstal nevyzkoušený.
+
+BINANCE = 'Binance vyplácí 3,6 mld. dolarů po hacku za 6,3 mld. dolarů'
+SOUTH_OF_MIDNIGHT = 'Compulsion Games a South of Midnight: Xbox financování jako neudržitelné'
+
+
+def _run_real_pick(pipeline, monkeypatch, topics, non_gaming=()):
+    calls, state = pipeline
+    checked = []
+
+    def _fake_is_gaming(client, topic):
+        checked.append(topic['topic'])
+        return (topic['topic'] not in non_gaming, 'zdůvodnění')
+
+    monkeypatch.setattr(auto_publish, '_pick_topics', _REAL_PICK_TOPICS)
+    monkeypatch.setattr(auto_publish.rss_scraper, 'format_articles_for_analysis', lambda a: 'clanky')
+    monkeypatch.setattr(auto_publish.claude_analyzer, 'analyze_articles_structured',
+                        lambda text, article_count=None: {'text': 'report', 'topics': topics})
+    monkeypatch.setattr(auto_publish.claude_analyzer, 'extract_key_insights', lambda a: {})
+    monkeypatch.setattr(auto_publish.file_manager, 'save_report', lambda *a, **kw: 'report.txt')
+    monkeypatch.setattr(auto_publish.topic_dedup, 'get_recent_published_topics', lambda *a, **kw: [])
+    monkeypatch.setattr(auto_publish.topic_relevance, '_llm_is_gaming', _fake_is_gaming)
+    auto_publish.run()
+    return calls, checked
+
+
+def test_regression_20261103_non_gaming_topic_is_skipped(pipeline, monkeypatch):
+    calls, _ = _run_real_pick(pipeline, monkeypatch,
+                              [_topic(BINANCE), _topic(SOUTH_OF_MIDNIGHT)], non_gaming={BINANCE})
+
+    assert calls['written'] == [SOUTH_OF_MIDNIGHT]
+    assert calls['published'] == [SOUTH_OF_MIDNIGHT]
+    skipped = [d for d in calls['decisions'] if d.get('reason') == 'non_gaming']
+    assert [d['topic'] for d in skipped] == [BINANCE]
+    assert skipped[0]['relevance_reason'] == 'zdůvodnění'
+
+
+def test_relevance_check_is_lazy(pipeline, monkeypatch):
+    """Po napsání článku se další kandidáti nekontrolují (neplatí se za ně)."""
+    _, checked = _run_real_pick(pipeline, monkeypatch,
+                                [_topic(SOUTH_OF_MIDNIGHT), _topic('Hollow Knight Silksong DLC')])
+
+    assert checked == [SOUTH_OF_MIDNIGHT]
+
+
+def test_only_non_gaming_topics_publish_nothing(pipeline, monkeypatch):
+    calls, _ = _run_real_pick(pipeline, monkeypatch, [_topic(BINANCE)], non_gaming={BINANCE})
+
+    assert calls['written'] == []
+    assert calls['published'] == []
+    assert len(calls['saved_history']) == 1

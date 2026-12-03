@@ -228,6 +228,32 @@ class TestEntityDrivenSearch:
 
 
 class TestPublishArticle:
+    def test_short_news_publishes_only_verified_trailer_after_lead(self, wired, topic, article, monkeypatch):
+        from bs4 import BeautifulSoup
+        import backfill_youtube
+
+        url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        monkeypatch.setattr(pp.youtube_embed, 'find_official_news_trailer', lambda t: url)
+        monkeypatch.setattr(pp.brand_logos, 'resolve_brand_logo_strict', lambda g: 8905)
+        monkeypatch.setattr(pp.internal_linking, 'enrich_with_internal_links',
+                            lambda *a, **kw: pytest.fail('Related blok nepatří do novinky'))
+        article.update(short_news=True, cs='<p>Perex.</p><p>Text <a href="https://example.org">odkazu</a>.</p>')
+        _, err = pp.publish_article(topic, article, title='T')
+        assert err is None
+        for post in wired['create_draft']:
+            soup = BeautifulSoup(pp.wp_publisher._to_gutenberg_blocks(post['content']), 'html.parser')
+            trailer = soup.blockquote.find_next_sibling()
+            assert trailer.name == 'p'
+            assert trailer.a['href'] == trailer.get_text() == url
+            assert len(soup.find_all('a')) == 1
+            assert post['source_info'] is None
+        published = wired['log'][-1]
+        assert published['sources'] == topic['sources'] and published['short_news']
+        # Ani pozdější údržba nesmí dodatečně vložit obecný přehrávač.
+        published['game_name'] = 'Real Game'
+        monkeypatch.setattr(backfill_youtube, '_get_post_raw_content', lambda *a: pytest.fail('backfill'))
+        backfill_youtube.heal_entry(published)
+
     def test_happy_path_cz_en(self, wired, topic, article, monkeypatch):
         monkeypatch.setattr(pp.brand_logos, 'resolve_brand_logo_strict', lambda g: 8905)
         result, err = pp.publish_article(topic, article, title='Steam Deck 2 přichází',
@@ -246,6 +272,7 @@ class TestPublishArticle:
         assert wired['social'][0]['image_path'] is None
 
     def test_image_path_generates_fb_images(self, wired, topic, article, monkeypatch):
+        monkeypatch.setattr(pp.config, 'SOCIAL_DRY_RUN', False)
         monkeypatch.setattr(pp.brand_logos, 'resolve_brand_logo_strict', lambda g: None)
         monkeypatch.setattr(pp.brand_logos, 'resolve_brand_logo', lambda *a: None)
 

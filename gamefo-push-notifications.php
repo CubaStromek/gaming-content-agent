@@ -2,9 +2,16 @@
 /**
  * Plugin Name: GameFo Push Notifications
  * Description: Handles device tokens and sends push notifications via Expo when new posts are published.
- * Version: 1.3.1
+ * Version: 1.4.0
  * Author: GAMEfo Team
  * Text Domain: gamefo-push
+ *
+ * Changelog:
+ *  1.4.0 - Fix Polylang/featured_media REST race (rest_after_insert_post priority 25 + async cron fallback),
+ *          strict Expo token regex + per-IP rate limit on /devices, MySQL 8 compatible unique-key migration,
+ *          atomic INSERT ON DUPLICATE KEY UPDATE, capability + nonce checks on admin actions, mask Expo token
+ *          input, stop logging raw device tokens, html_entity_decode on push titles, 48h receipt expiry.
+ *  1.3.1 - Previous stable release.
  */
 
 if (!defined('ABSPATH')) {
@@ -33,14 +40,12 @@ function gamefo_create_device_table() {
     require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
     dbDelta($sql);
 
-    add_option('gamefo_push_db_version', '1.1');
+    add_option('gamefo_push_db_version', '1.2');
 }
 register_activation_hook(__FILE__, 'gamefo_create_device_table');
-
-// Also create table when theme is switched (for theme-bundled version)
 add_action('after_switch_theme', 'gamefo_create_device_table');
 
-// Migrate existing DB
+// Migrate existing DB safely (MySQL 8 & MariaDB compatible)
 add_action('init', function() {
     global $wpdb;
     $table_name = $wpdb->prefix . 'gamefo_devices';
@@ -52,43 +57,71 @@ add_action('init', function() {
         update_option('gamefo_push_db_version', '1.1');
     }
 
-    // v1.2 — deduplicate tokens + ensure UNIQUE KEY
-    // dbDelta nepřidává UNIQUE KEY do existující tabulky — musíme sami
+    // v1.2 — deduplicate tokens + ensure UNIQUE KEY (MySQL 8 compatible)
     if (version_compare($db_version, '1.2', '<')) {
-        // Smaž duplikáty: ponechej jen nejnovější záznam pro každý token
         $wpdb->query("
             DELETE d1 FROM {$table_name} d1
             INNER JOIN {$table_name} d2
             ON d1.token = d2.token AND d1.id < d2.id
         ");
 
-        // Přidej UNIQUE KEY pokud chybí (ALTER IGNORE přeskočí zbývající duplikáty)
-        $wpdb->query("ALTER TABLE {$table_name} ADD UNIQUE KEY IF NOT EXISTS token_unique (token)");
+        $has_unique = $wpdb->get_var(
+            "SHOW INDEX FROM {$table_name} WHERE Column_name = 'token' AND Non_unique = 0"
+        );
+        $ok = true;
+        if (!$has_unique) {
+            $res = $wpdb->query("ALTER TABLE {$table_name} ADD UNIQUE KEY token_unique (token)");
+            if ($res === false && !empty($wpdb->last_error)) {
+                $ok = false;
+                gamefo_push_log('MIGRATION v1.2 FAILED: ' . $wpdb->last_error);
+            }
+        }
 
-        update_option('gamefo_push_db_version', '1.2');
-        gamefo_push_log('MIGRATION v1.2: duplicates removed, unique key ensured');
+        if ($ok) {
+            update_option('gamefo_push_db_version', '1.2');
+            gamefo_push_log('MIGRATION v1.2: duplicates removed, unique key ensured');
+        }
     }
 });
 
 /**
- * 2. REST API Endpoint to Register Token
+ * Helper: strict Expo push token validation
+ */
+function gamefo_is_valid_expo_token($token) {
+    return is_string($token)
+        && preg_match('/^ExponentPushToken\[[A-Za-z0-9_\-]{10,64}\]$/', $token) === 1;
+}
+
+/**
+ * Helper: simple per-IP transient rate limit for public endpoints
+ */
+function gamefo_check_rate_limit($bucket, $max_requests = 30, $window_sec = 60) {
+    $ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : 'unknown';
+    $key = 'gamefo_rl_' . $bucket . '_' . md5($ip);
+    $count = (int) get_transient($key);
+    if ($count >= $max_requests) {
+        return false;
+    }
+    set_transient($key, $count + 1, $window_sec);
+    return true;
+}
+
+/**
+ * 2. REST API Endpoints to Register/Unregister Token
  */
 add_action('rest_api_init', function () {
-    // Register device token
     register_rest_route('gamefo/v1', '/devices', array(
         'methods' => 'POST',
         'callback' => 'gamefo_register_device',
         'permission_callback' => '__return_true'
     ));
 
-    // Unregister device token
     register_rest_route('gamefo/v1', '/devices', array(
         'methods' => 'DELETE',
         'callback' => 'gamefo_unregister_device',
         'permission_callback' => '__return_true'
     ));
 
-    // Get device count (for admin)
     register_rest_route('gamefo/v1', '/devices/count', array(
         'methods' => 'GET',
         'callback' => 'gamefo_get_device_count',
@@ -103,71 +136,52 @@ add_action('rest_api_init', function () {
  */
 function gamefo_register_device(WP_REST_Request $request) {
     global $wpdb;
-    $token = sanitize_text_field($request->get_param('token'));
-    $platform = sanitize_text_field($request->get_param('platform') ?: 'unknown');
-    $language = sanitize_text_field($request->get_param('language') ?: 'cs');
 
-    gamefo_push_log('REGISTER request: platform=' . $platform . ', language=' . $language . ', token=' . substr($token ?: '(empty)', 0, 40) . '...');
+    if (!gamefo_check_rate_limit('devices_reg', 30, 60)) {
+        return new WP_Error('rate_limited', 'Too many requests', array('status' => 429));
+    }
 
-    // Validate language
+    $token = sanitize_text_field((string) $request->get_param('token'));
+    $platform = sanitize_text_field((string) ($request->get_param('platform') ?: 'unknown'));
+    $language = sanitize_text_field((string) ($request->get_param('language') ?: 'cs'));
+
+    if (!in_array($platform, array('android', 'ios', 'web', 'unknown'), true)) {
+        $platform = 'unknown';
+    }
     if (!in_array($language, array('cs', 'en'), true)) {
         $language = 'cs';
     }
 
-    // Validate Expo token format (compatible with PHP 7.4+)
-    if (!$token || strpos($token, 'ExponentPushToken') !== 0) {
-        gamefo_push_log('REGISTER rejected: invalid token format');
+    // Strict Expo token check — nezahlcujeme wp_options log při neplatných requestech
+    if (!gamefo_is_valid_expo_token($token)) {
         return new WP_Error(
             'invalid_token',
-            'Valid Expo push token required (must start with ExponentPushToken)',
+            'Valid Expo push token required (ExponentPushToken[...])',
             array('status' => 400)
         );
     }
 
     $table_name = $wpdb->prefix . 'gamefo_devices';
+    $now = current_time('mysql');
 
-    // Explicitní upsert — funguje i bez UNIQUE KEY v DB (bezpečné pro všechny verze tabulky)
-    $existing_id = $wpdb->get_var($wpdb->prepare(
-        "SELECT id FROM $table_name WHERE token = %s",
-        $token
+    // Atomický upsert (chráněný UNIQUE KEY na token)
+    $result = $wpdb->query($wpdb->prepare(
+        "INSERT INTO {$table_name} (token, platform, language, created_at, last_used)
+         VALUES (%s, %s, %s, %s, %s)
+         ON DUPLICATE KEY UPDATE platform = VALUES(platform), language = VALUES(language), last_used = VALUES(last_used)",
+        $token,
+        $platform,
+        $language,
+        $now,
+        $now
     ));
-
-    if ($existing_id) {
-        // Token existuje — jen aktualizuj jazyk a platform
-        $result = $wpdb->update(
-            $table_name,
-            array('platform' => $platform, 'language' => $language, 'last_used' => current_time('mysql')),
-            array('id' => $existing_id),
-            array('%s', '%s', '%s'),
-            array('%d')
-        );
-        gamefo_push_log('REGISTER UPDATE: existing token language set to ' . $language);
-    } else {
-        // Nový token — vlož
-        $result = $wpdb->insert(
-            $table_name,
-            array(
-                'token' => $token,
-                'platform' => $platform,
-                'language' => $language,
-                'created_at' => current_time('mysql'),
-                'last_used' => current_time('mysql')
-            ),
-            array('%s', '%s', '%s', '%s', '%s')
-        );
-        gamefo_push_log('REGISTER INSERT: new token, platform=' . $platform . ', lang=' . $language);
-    }
 
     if ($result === false) {
         gamefo_push_log('REGISTER failed: DB error — ' . $wpdb->last_error);
-        return new WP_Error(
-            'db_error',
-            'Failed to save token',
-            array('status' => 500)
-        );
+        return new WP_Error('db_error', 'Failed to save token', array('status' => 500));
     }
 
-    gamefo_push_log('REGISTER OK: token saved, platform=' . $platform . ', lang=' . $language);
+    gamefo_push_log('REGISTER OK: platform=' . $platform . ', lang=' . $language);
     return new WP_REST_Response(array(
         'success' => true,
         'message' => 'Device registered successfully'
@@ -179,19 +193,23 @@ function gamefo_register_device(WP_REST_Request $request) {
  */
 function gamefo_unregister_device(WP_REST_Request $request) {
     global $wpdb;
-    $token = sanitize_text_field($request->get_param('token'));
 
-    gamefo_push_log('UNREGISTER request: token=' . substr($token ?: '(empty)', 0, 40) . '...');
+    if (!gamefo_check_rate_limit('devices_unreg', 30, 60)) {
+        return new WP_Error('rate_limited', 'Too many requests', array('status' => 429));
+    }
 
-    if (!$token) {
-        gamefo_push_log('UNREGISTER rejected: empty token');
-        return new WP_Error('invalid_token', 'Token required', array('status' => 400));
+    $token = sanitize_text_field((string) $request->get_param('token'));
+
+    if (!gamefo_is_valid_expo_token($token)) {
+        return new WP_Error('invalid_token', 'Valid Expo push token required', array('status' => 400));
     }
 
     $table_name = $wpdb->prefix . 'gamefo_devices';
     $deleted = $wpdb->delete($table_name, array('token' => $token), array('%s'));
 
-    gamefo_push_log('UNREGISTER OK: ' . ($deleted ? 'token removed' : 'token not found in DB'));
+    if ($deleted) {
+        gamefo_push_log('UNREGISTER OK: token removed');
+    }
     return new WP_REST_Response(array(
         'success' => true,
         'message' => 'Device unregistered'
@@ -212,38 +230,70 @@ function gamefo_get_device_count() {
 }
 
 /**
- * 3. Send Notification on Post Publish
+ * 3. Send Notification on Post Publish (Polylang + featured_media race-safe)
+ *
+ * REST API publish: transition_post_status běží PŘED rest_after_insert_post
+ * (kde Polylang nastaví jazyk en a REST controller doplní featured_media).
+ * Proto při REST_REQUEST jen označíme post jako čekající a odešleme ho až v
+ * rest_after_insert_post s prioritou 25 (po pll_set_post_language na prioritě 10).
+ * Mimo REST (WP Admin) odložíme odeslání o 5 s přes WP-Cron.
  */
 add_action('transition_post_status', 'gamefo_send_push_on_publish', 10, 3);
+add_action('rest_after_insert_post', 'gamefo_flush_rest_push', 25, 2);
+add_action('gamefo_async_send_push', 'gamefo_handle_async_push', 10, 1);
 
 function gamefo_send_push_on_publish($new_status, $old_status, $post) {
-    // Only trigger when post transitions TO 'publish' FROM something else
     if ($new_status !== 'publish' || $old_status === 'publish') {
         return;
     }
-
-    // Only for 'post' post type
     if ($post->post_type !== 'post') {
         return;
     }
-
-    // Skip autosaves and revisions
     if (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE) {
         return;
     }
-
     if (wp_is_post_revision($post->ID)) {
         return;
     }
 
-    // Prevent duplicate sends using transient
     $transient_key = 'gamefo_push_sent_' . $post->ID;
     if (get_transient($transient_key)) {
         return;
     }
-    set_transient($transient_key, true, 60); // Prevent re-send for 60 seconds
+    set_transient($transient_key, true, 120);
 
-    // Send the notification
+    if (defined('REST_REQUEST') && REST_REQUEST) {
+        if (!isset($GLOBALS['gamefo_pending_rest_push']) || !is_array($GLOBALS['gamefo_pending_rest_push'])) {
+            $GLOBALS['gamefo_pending_rest_push'] = array();
+        }
+        $GLOBALS['gamefo_pending_rest_push'][$post->ID] = true;
+        return;
+    }
+
+    if (!wp_next_scheduled('gamefo_async_send_push', array($post->ID))) {
+        wp_schedule_single_event(time() + 5, 'gamefo_async_send_push', array($post->ID));
+        if (function_exists('spawn_cron')) {
+            spawn_cron();
+        }
+    }
+}
+
+function gamefo_flush_rest_push($post, $request) {
+    if (empty($GLOBALS['gamefo_pending_rest_push'][$post->ID])) {
+        return;
+    }
+    unset($GLOBALS['gamefo_pending_rest_push'][$post->ID]);
+    $fresh_post = get_post($post->ID);
+    if ($fresh_post && $fresh_post->post_status === 'publish') {
+        gamefo_send_push_notification($fresh_post);
+    }
+}
+
+function gamefo_handle_async_push($post_id) {
+    $post = get_post((int) $post_id);
+    if (!$post || $post->post_status !== 'publish' || $post->post_type !== 'post') {
+        return;
+    }
     gamefo_send_push_notification($post);
 }
 
@@ -252,24 +302,25 @@ function gamefo_send_push_on_publish($new_status, $old_status, $post) {
  */
 function gamefo_push_log($message) {
     $log = get_option('gamefo_push_log', array());
+    if (!is_array($log)) {
+        $log = array();
+    }
     $log[] = array(
         'time' => current_time('Y-m-d H:i:s'),
         'message' => $message,
     );
-    // Keep last 50 entries
     $log = array_slice($log, -50);
     update_option('gamefo_push_log', $log, false);
 }
 
 /**
- * Send push notification to all registered devices
+ * Send push notification to all registered devices for post language
  */
 function gamefo_send_push_notification($post) {
     global $wpdb;
     $table_name = $wpdb->prefix . 'gamefo_devices';
 
-    // Detect post language via Polylang
-    $post_lang = 'cs'; // default
+    $post_lang = 'cs';
     if (function_exists('pll_get_post_language') && $post->ID > 0) {
         $detected = pll_get_post_language($post->ID, 'slug');
         if ($detected) {
@@ -277,13 +328,12 @@ function gamefo_send_push_notification($post) {
         }
     }
 
-    // Filter tokens by post language
     $tokens = $wpdb->get_col($wpdb->prepare(
         "SELECT token FROM $table_name WHERE language = %s",
         $post_lang
     ));
 
-    gamefo_push_log('Post language: ' . $post_lang . ', matching devices: ' . count($tokens));
+    gamefo_push_log('Post #' . $post->ID . ' lang=' . $post_lang . ', matching devices=' . count($tokens));
 
     if (empty($tokens)) {
         gamefo_push_log('No devices for language "' . $post_lang . '", skipping.');
@@ -292,22 +342,19 @@ function gamefo_send_push_notification($post) {
 
     $api_url = 'https://exp.host/--/api/v2/push/send';
 
-    // Prepare notification content — localized title
     $title = ($post_lang === 'en') ? 'NEW LOG RECEIVED' : 'NOVY LOG PRIJAT';
-    $body = wp_strip_all_tags($post->post_title);
+    $body = html_entity_decode(wp_strip_all_tags($post->post_title), ENT_QUOTES, 'UTF-8');
     $data = array(
         'postId' => $post->ID,
-        'url' => get_permalink($post->ID),
+        'url' => ($post->ID > 0) ? get_permalink($post->ID) : home_url('/'),
         'type' => 'new_post'
     );
 
-    // Get featured image if available
     $image = null;
-    if ($post->ID && has_post_thumbnail($post->ID)) {
+    if ($post->ID > 0 && has_post_thumbnail($post->ID)) {
         $image = get_the_post_thumbnail_url($post->ID, 'medium');
     }
 
-    // Build headers — include Expo access token if configured
     $headers = array(
         'Content-Type' => 'application/json',
         'Accept' => 'application/json',
@@ -316,13 +363,12 @@ function gamefo_send_push_notification($post) {
     $expo_token = get_option('gamefo_expo_access_token', '');
     if (!empty($expo_token)) {
         $headers['Authorization'] = 'Bearer ' . $expo_token;
-        gamefo_push_log('Using Expo access token: ' . substr($expo_token, 0, 8) . '...');
     } else {
         gamefo_push_log('WARNING: No Expo access token configured!');
     }
 
-    // Chunking for Expo API (max 100 per request)
     $chunks = array_chunk($tokens, 100);
+    $now_ts = time();
 
     foreach ($chunks as $chunk) {
         $messages = array();
@@ -337,17 +383,14 @@ function gamefo_send_push_notification($post) {
                 'priority' => 'high',
                 'channelId' => 'default',
             );
-
             if ($image) {
                 $message['image'] = $image;
             }
-
             $messages[] = $message;
         }
 
         if (!empty($messages)) {
-            gamefo_push_log('Sending ' . count($messages) . ' message(s) to Expo API...');
-            gamefo_push_log('Payload: ' . wp_json_encode($messages));
+            gamefo_push_log('Sending ' . count($messages) . ' message(s) to Expo API (title="' . substr($body, 0, 60) . '")');
 
             $response = wp_remote_post($api_url, array(
                 'headers' => $headers,
@@ -363,11 +406,13 @@ function gamefo_send_push_notification($post) {
                 $body_text = wp_remote_retrieve_body($response);
                 gamefo_push_log('Expo response: HTTP ' . $status_code);
 
-                // Parse response and remove invalid tokens + save ticket IDs for receipt checking
                 $result = json_decode($body_text, true);
                 if (isset($result['data']) && is_array($result['data'])) {
                     $invalid_tokens = array();
                     $pending_receipts = get_option('gamefo_pending_receipts', array());
+                    if (!is_array($pending_receipts)) {
+                        $pending_receipts = array();
+                    }
                     foreach ($result['data'] as $i => $ticket) {
                         if (isset($ticket['status']) && $ticket['status'] === 'error'
                             && isset($ticket['details']['error'])
@@ -375,11 +420,12 @@ function gamefo_send_push_notification($post) {
                             && isset($chunk[$i])) {
                             $invalid_tokens[] = $chunk[$i];
                         } elseif (isset($ticket['id']) && isset($chunk[$i])) {
-                            // Save ticket ID → token mapping for later receipt check
-                            $pending_receipts[$ticket['id']] = $chunk[$i];
+                            $pending_receipts[$ticket['id']] = array(
+                                'token' => $chunk[$i],
+                                'ts' => $now_ts,
+                            );
                         }
                     }
-                    // Keep only last 500 receipts to prevent unbounded growth
                     if (count($pending_receipts) > 500) {
                         $pending_receipts = array_slice($pending_receipts, -500, 500, true);
                     }
@@ -424,26 +470,30 @@ add_action('admin_menu', function() {
 });
 
 function gamefo_push_admin_page() {
+    if (!current_user_can('manage_options')) {
+        wp_die(esc_html__('You do not have permission to access this page.', 'gamefo-push'));
+    }
+
     global $wpdb;
     $table_name = $wpdb->prefix . 'gamefo_devices';
+    $nonce = isset($_POST['_wpnonce']) ? sanitize_text_field(wp_unslash($_POST['_wpnonce'])) : '';
 
-    // Handle reset all devices
-    if (isset($_POST['reset_devices']) && wp_verify_nonce($_POST['_wpnonce'], 'gamefo_reset_devices')) {
+    if (isset($_POST['reset_devices']) && wp_verify_nonce($nonce, 'gamefo_reset_devices')) {
         $wpdb->query("TRUNCATE TABLE $table_name");
         delete_option('gamefo_pending_receipts');
         gamefo_push_log('--- ALL DEVICES RESET (table truncated, ID counter reset to 1) ---');
         echo '<div class="notice notice-success"><p>All devices removed, ID counter reset to 1.</p></div>';
     }
 
-    // Handle token deletion
-    if (isset($_POST['delete_token']) && wp_verify_nonce($_POST['_wpnonce'], 'gamefo_delete_token')) {
-        $token_id = intval($_POST['token_id']);
-        $wpdb->delete($table_name, array('id' => $token_id), array('%d'));
-        echo '<div class="notice notice-success"><p>Token deleted.</p></div>';
+    if (isset($_POST['delete_token']) && wp_verify_nonce($nonce, 'gamefo_delete_token')) {
+        $token_id = isset($_POST['token_id']) ? intval($_POST['token_id']) : 0;
+        if ($token_id > 0) {
+            $wpdb->delete($table_name, array('id' => $token_id), array('%d'));
+            echo '<div class="notice notice-success"><p>Token deleted.</p></div>';
+        }
     }
 
-    // Handle test notification
-    if (isset($_POST['send_test']) && wp_verify_nonce($_POST['_wpnonce'], 'gamefo_send_test')) {
+    if (isset($_POST['send_test']) && wp_verify_nonce($nonce, 'gamefo_send_test')) {
         $test_post = (object) array(
             'ID' => 0,
             'post_title' => 'Test Notification',
@@ -454,20 +504,18 @@ function gamefo_push_admin_page() {
         echo '<div class="notice notice-success"><p>Test notification sent! See log below.</p></div>';
     }
 
-    // Handle manual receipt check
-    if (isset($_POST['check_receipts']) && wp_verify_nonce($_POST['_wpnonce'], 'gamefo_check_receipts')) {
+    if (isset($_POST['check_receipts']) && wp_verify_nonce($nonce, 'gamefo_check_receipts')) {
         $pending_count = count(get_option('gamefo_pending_receipts', array()));
         if ($pending_count > 0) {
             gamefo_push_log('--- MANUAL RECEIPT CHECK TRIGGERED ---');
             gamefo_check_push_receipts();
-            echo '<div class="notice notice-success"><p>Receipt check done (' . $pending_count . ' ticket(s) checked). See log below.</p></div>';
+            echo '<div class="notice notice-success"><p>Receipt check done (' . intval($pending_count) . ' ticket(s) checked). See log below.</p></div>';
         } else {
             echo '<div class="notice notice-warning"><p>No pending receipts to check. Send a notification first.</p></div>';
         }
     }
 
-    // Handle log clear
-    if (isset($_POST['clear_log']) && wp_verify_nonce($_POST['_wpnonce'], 'gamefo_clear_log')) {
+    if (isset($_POST['clear_log']) && wp_verify_nonce($nonce, 'gamefo_clear_log')) {
         delete_option('gamefo_push_log');
         echo '<div class="notice notice-success"><p>Log cleared.</p></div>';
     }
@@ -483,12 +531,12 @@ function gamefo_push_admin_page() {
             <form method="post" action="options.php">
                 <?php settings_fields('gamefo_push_settings'); ?>
                 <p>
-                    <input type="text" name="gamefo_expo_access_token"
+                    <input type="password" name="gamefo_expo_access_token" autocomplete="off"
                         value="<?php echo esc_attr(get_option('gamefo_expo_access_token', '')); ?>"
                         class="regular-text" placeholder="Expo access token" />
                 </p>
                 <p class="description">
-                    Get your token at <a href="https://expo.dev/accounts/[owner]/settings/access-tokens" target="_blank">expo.dev → Settings → Access Tokens</a>.
+                    Get your token at <a href="https://expo.dev/accounts/[owner]/settings/access-tokens" target="_blank" rel="noopener noreferrer">expo.dev → Settings → Access Tokens</a>.
                     Required for push delivery and expo.dev dashboard visibility.
                 </p>
                 <?php submit_button('Save Token', 'secondary'); ?>
@@ -501,7 +549,8 @@ function gamefo_push_admin_page() {
             <p><strong>Expo token:</strong> <?php echo get_option('gamefo_expo_access_token', '') ? '✅ Configured' : '❌ Not set'; ?></p>
             <form method="post" style="margin-top: 15px; display: flex; gap: 8px; align-items: flex-start;">
                 <?php wp_nonce_field('gamefo_send_test'); ?>
-                <button type="submit" name="send_test" class="button button-secondary">
+                <button type="submit" name="send_test" class="button button-secondary"
+                        onclick="return confirm('Send a live TEST notification to ALL registered CS devices?');">
                     Send Test Notification
                 </button>
             </form>
@@ -511,7 +560,7 @@ function gamefo_push_admin_page() {
                 <button type="submit" name="check_receipts" class="button button-secondary">
                     Check Receipts Now
                 </button>
-                <span class="description" style="margin-left: 8px;"><?php echo $pending_count; ?> pending</span>
+                <span class="description" style="margin-left: 8px;"><?php echo intval($pending_count); ?> pending</span>
             </form>
         </div>
 
@@ -541,7 +590,7 @@ function gamefo_push_admin_page() {
                     <?php foreach ($devices as $device) : ?>
                         <tr>
                             <td><?php echo esc_html($device->id); ?></td>
-                            <td><code style="font-size: 11px;"><?php echo esc_html(substr($device->token, 0, 40) . '...'); ?></code></td>
+                            <td><code style="font-size: 11px;"><?php echo esc_html(substr($device->token, 0, 24) . '...'); ?></code></td>
                             <td><?php echo esc_html($device->platform); ?></td>
                             <td><?php echo esc_html(isset($device->language) ? strtoupper($device->language) : '—'); ?></td>
                             <td><?php echo esc_html($device->created_at); ?></td>
@@ -586,7 +635,7 @@ function gamefo_push_admin_page() {
                 } elseif (strpos($entry['message'], 'REGISTER') === 0 || strpos($entry['message'], 'UNREGISTER') === 0) {
                     $color = '#c586c0';
                 }
-                echo '<div style="color:' . $color . ';">';
+                echo '<div style="color:' . esc_attr($color) . ';">';
                 echo '<span style="color:#888;">[' . esc_html($entry['time']) . ']</span> ';
                 echo esc_html($entry['message']);
                 echo '</div>';
@@ -607,27 +656,43 @@ function gamefo_push_admin_page() {
 }
 
 /**
- * 5. Daily receipt check — cleans up tokens from uninstalled apps
+ * 5. Daily receipt check — cleans up tokens from uninstalled apps + expires stale receipts (>48h)
  */
 add_action('gamefo_daily_receipt_check', 'gamefo_check_push_receipts');
 
-// Schedule daily event on plugin load (if not already scheduled)
 add_action('init', function() {
     if (!wp_next_scheduled('gamefo_daily_receipt_check')) {
         wp_schedule_event(time(), 'daily', 'gamefo_daily_receipt_check');
     }
 });
 
-// Clean up cron on plugin deactivation
 register_deactivation_hook(__FILE__, function() {
     wp_clear_scheduled_hook('gamefo_daily_receipt_check');
+    wp_clear_scheduled_hook('gamefo_async_send_push');
 });
 
 function gamefo_check_push_receipts() {
     global $wpdb;
 
     $pending = get_option('gamefo_pending_receipts', array());
+    if (empty($pending) || !is_array($pending)) {
+        return;
+    }
+
+    // Expiruj tickety starší než 48 hodin (Expo je drží max 24h)
+    $cutoff = time() - (48 * 3600);
+    $expired = 0;
+    foreach ($pending as $tid => $entry) {
+        if (is_array($entry) && isset($entry['ts']) && $entry['ts'] < $cutoff) {
+            unset($pending[$tid]);
+            $expired++;
+        }
+    }
     if (empty($pending)) {
+        update_option('gamefo_pending_receipts', array(), false);
+        if ($expired > 0) {
+            gamefo_push_log('Receipt check: expired ' . $expired . ' stale ticket(s)');
+        }
         return;
     }
 
@@ -646,7 +711,6 @@ function gamefo_check_push_receipts() {
     $table_name = $wpdb->prefix . 'gamefo_devices';
     $removed = 0;
 
-    // Expo receipts API accepts max 1000 IDs per request
     foreach (array_chunk($ticket_ids, 300) as $chunk) {
         $response = wp_remote_post('https://exp.host/--/api/v2/push/getReceipts', array(
             'headers' => $headers,
@@ -670,21 +734,22 @@ function gamefo_check_push_receipts() {
                 && isset($receipt['details']['error'])
                 && $receipt['details']['error'] === 'DeviceNotRegistered'
                 && isset($pending[$ticket_id])) {
-                $bad_token = $pending[$ticket_id];
-                $wpdb->delete($table_name, array('token' => $bad_token), array('%s'));
-                $removed++;
+                $entry = $pending[$ticket_id];
+                $bad_token = is_array($entry) ? ($entry['token'] ?? '') : (string) $entry;
+                if ($bad_token !== '') {
+                    $wpdb->delete($table_name, array('token' => $bad_token), array('%s'));
+                    $removed++;
+                }
             }
-            // Remove processed ticket regardless of result
             unset($pending[$ticket_id]);
         }
     }
 
-    // Clear all processed receipts
     update_option('gamefo_pending_receipts', $pending, false);
 
     if ($removed > 0) {
         gamefo_push_log('Receipt cleanup: removed ' . $removed . ' invalid token(s)');
     } else {
-        gamefo_push_log('Receipt check done: all tokens valid');
+        gamefo_push_log('Receipt check done: all tokens valid' . ($expired > 0 ? " (expired {$expired})" : ''));
     }
 }

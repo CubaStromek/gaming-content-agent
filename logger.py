@@ -7,9 +7,12 @@ import os
 import re
 import sys
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+_PROJECT_ROOT = Path(__file__).resolve().parent
+load_dotenv(_PROJECT_ROOT / ".env")
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -19,13 +22,21 @@ _SENSITIVE_PATTERNS = [
     (re.compile(r'sk-ant-[a-zA-Z0-9\-_]{10,}'), 'sk-ant-***'),
     # Telegram bot tokeny (např. v URL api.telegram.org/bot<token>/...)
     (re.compile(r'bot\d+:[A-Za-z0-9_-]{20,}'), 'bot***'),
+    # Meta / Facebook / Threads Graph API tokeny
+    (re.compile(r'\bEAA[A-Za-z0-9]{20,}'), 'EAA***'),
+    # JSON / uvozovkový formát: "access_token": "...", "api_key": "..."
+    (re.compile(r'(?i)(["\'])(api[_-]?key|access[_-]?token|password|token|secret|app[_-]?password|client[_-]?secret)\1\s*:\s*(["\'])[^"\']+\3'),
+     lambda m: f'{m.group(1)}{m.group(2)}{m.group(1)}: {m.group(3)}***{m.group(3)}'),
+    # WP Application Password s mezerami (4–6 skupin po 4 znacích, např. password=abcd efgh ijkl mnop)
+    (re.compile(r'(?i)(password|app[_-]?password)\s*[=:]\s*(?:[A-Za-z0-9]{4}\s+){2,5}[A-Za-z0-9]{4}\b'),
+     lambda m: f'{m.group(1)}=***'),
     # Obecné API klíče / tokeny v key=value formátu
-    (re.compile(r'(?i)(api[_-]?key|password|token|secret|app[_-]?password)\s*[=:]\s*\S+'),
+    (re.compile(r'(?i)(api[_-]?key|access[_-]?token|password|token|secret|app[_-]?password|client[_-]?secret)\s*[=:]\s*["\']?[^\s"\',}]+["\']?'),
      lambda m: f'{m.group(1)}=***'),
     # Basic Auth header hodnoty
     (re.compile(r'Basic\s+[A-Za-z0-9+/=]{10,}'), 'Basic ***'),
-    # Bearer token hodnoty
-    (re.compile(r'Bearer\s+[A-Za-z0-9\-_.]{10,}'), 'Bearer ***'),
+    # Bearer token hodnoty (včetně Base64 znaků + / =)
+    (re.compile(r'Bearer\s+[A-Za-z0-9\-_.+/=]{10,}'), 'Bearer ***'),
 ]
 
 
@@ -75,12 +86,12 @@ class SanitizingFilter(logging.Filter):
         return _sanitize(text)
 
 
-def setup_logger(name: str) -> logging.Logger:
+def setup_logger(name: str, log_file: str = None) -> logging.Logger:
     """
     Vrátí konfigurovaný logger s daným názvem.
 
     Formát: %(asctime)s [%(levelname)s] %(message)s
-    Handler: StreamHandler (stdout) — zachovává kompatibilitu se subprocess čtením.
+    Handler: StreamHandler (stdout) + volitelně RotatingFileHandler (5 MB × 5 záloh).
     Sanitizace: Automatické maskování API klíčů, hesel a tokenů.
     """
     logger = logging.getLogger(name)
@@ -88,17 +99,31 @@ def setup_logger(name: str) -> logging.Logger:
     if logger.handlers:
         return logger
 
-    logger.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
+    level = getattr(logging, LOG_LEVEL, logging.INFO)
+    logger.setLevel(level)
+
+    formatter = SanitizingFormatter("%(asctime)s [%(levelname)s] %(message)s")
 
     handler = logging.StreamHandler(sys.stdout)
-    handler.setLevel(getattr(logging, LOG_LEVEL, logging.INFO))
-
-    # Sanitizace přes Formatter — pokrývá i tracebacky z exc_info,
-    # které by filtr na msg/args minul.
-    formatter = SanitizingFormatter("%(asctime)s [%(levelname)s] %(message)s")
+    handler.setLevel(level)
     handler.setFormatter(formatter)
-
     logger.addHandler(handler)
+
+    if log_file:
+        try:
+            log_path = Path(log_file)
+            if not log_path.is_absolute():
+                log_path = _PROJECT_ROOT / "logs" / log_path
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                str(log_path), maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+            )
+            file_handler.setLevel(level)
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
+        except OSError:
+            pass
+
     logger.propagate = False
 
     return logger

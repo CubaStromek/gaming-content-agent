@@ -42,6 +42,10 @@
                     <h3>Skip reasons (30 dní)</h3>
                     <div id="skipReasonsList"></div>
                 </div>
+                <div class="health-costs-panel" id="healthCostsPanel">
+                    <h3>Náklady LLM &amp; zdraví zdrojů (30 dní)</h3>
+                    <div id="healthCostsBody" class="dh-loading">Načítám statistiky…</div>
+                </div>
             </div>
 
             <!-- Skoring -->
@@ -136,6 +140,13 @@
                     <div class="panel-body" style="text-align:center;">
                         <div style="font-family:'JetBrains Mono',monospace;font-size:0.7rem;color:#9ca3af;margin-bottom:0.5rem;" id="feedsSummary">-</div>
                         <button class="btn btn-secondary" style="width:100%;font-size:0.7rem;" onclick="openFeedsModal()">MANAGE_FEEDS</button>
+                    </div>
+                </div>
+
+                <div class="panel">
+                    <div class="panel-header">LLM Náklady (30d)</div>
+                    <div class="panel-body" style="text-align:center;">
+                        <div style="font-family:'JetBrains Mono',monospace;font-size:0.72rem;color:#9ca3af;" id="sidebarCostSummary">-</div>
                     </div>
                 </div>
 

@@ -159,6 +159,17 @@ class TestBuildSourcesHtml:
 
 class TestScrapeFullArticle:
     @patch('article_writer.requests.get')
+    def test_supplies_source_date_for_relative_dates(self, mock_get):
+        mock_get.return_value.text = (
+            '<html><head><meta property="article:published_time" '
+            'content="2026-11-11T18:45:00-05:00"></head>'
+            '<body><article>The patch arrives tomorrow.</article></body></html>'
+        )
+        text = article_writer.scrape_full_article("https://example.com/patch")
+        assert 'Datum vydání podkladu: 2026-11-11' in text
+        assert 'The patch arrives tomorrow.' in text
+
+    @patch('article_writer.requests.get')
     def test_scrapes_article_content(self, mock_get):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -192,6 +203,50 @@ class TestScrapeFullArticle:
 
 
 class TestWriteArticle:
+    @pytest.mark.parametrize(('status_tag', 'length', 'short_news'), [
+        ('news', None, True), ('update', None, True), ('tema', 'short', True),
+        ('news', 'medium', False), ('review', None, False), ('preview', 'long', False),
+    ])
+    @patch('article_writer._call_api')
+    def test_format_reaches_both_languages(self, mock_api, status_tag, length, short_news):
+        def response(text):
+            return MagicMock(content=[MagicMock(type='text', text=text)], stop_reason='end_turn',
+                             usage=MagicMock(input_tokens=100, output_tokens=100))
+
+        mock_api.side_effect = [
+            response('TITULEK CZ: Novinka o hře\n=== ČESKY ===\n<p>Popis.</p>'),
+            response('TITULEK EN: Game news\n=== ENGLISH ===\n<p>The news.</p>'),
+        ]
+        topic = {'topic': 'Game', 'status_tag': status_tag, 'angle': 'Napiš osobní názor.'}
+        result = article_writer.write_article(topic, ['The developer released a patch.'], length)
+        cs_call, en_call = [call.args[4][0]['content'] for call in mock_api.call_args_list]
+        assert result['short_news'] is short_news
+        assert result['cs'].count('<blockquote') == result['en'].count('<blockquote') == 1
+        if short_news:
+            assert cs_call[0]['text'] == article_writer.SHORT_NEWS_CS_PROMPT
+            assert en_call[0]['text'] == article_writer.SHORT_NEWS_EN_PROMPT
+            assert topic['angle'] not in cs_call[1]['text']
+            assert result['corrected_title'] == 'Novinka o\u00a0hře'
+        else:
+            assert cs_call[0]['text'] == article_writer._ANALYSIS_CS_PROMPT
+            assert en_call[0]['text'] == article_writer._EN_PROMPT
+            assert topic['angle'] in cs_call[1]['text']
+
+    @patch('article_writer._call_api')
+    def test_short_news_requires_readable_sources(self, mock_api):
+        result = article_writer.write_article({'topic': 'Návrh z RSS'}, [' ', '[Chyba: 403]'])
+        assert 'error' in result
+        mock_api.assert_not_called()
+
+    @patch('article_writer._call_api')
+    def test_short_news_with_only_a_url_is_not_publishable(self, mock_api):
+        mock_api.return_value = MagicMock(content=[MagicMock(
+            type='text', text='TITULEK CZ: Titulek\n=== ČESKY ===\n<p>https://example.com/</p>'
+        )])
+        result = article_writer.write_article({'topic': 'Novinka'}, ['Text zdroje'])
+        assert 'error' in result
+        assert mock_api.call_count == 1
+
     @patch('article_writer._call_api')
     def test_returns_cs_and_en(self, mock_api):
         mock_message = MagicMock()

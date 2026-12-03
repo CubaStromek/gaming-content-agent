@@ -17,10 +17,12 @@ Použití:
 
 import argparse
 import json
+from datetime import datetime
 
 import requests
 
 import brand_logos
+import publish_pipeline
 import wp_publisher
 import youtube_embed
 from database import get_db
@@ -51,28 +53,40 @@ def _published_since(since, limit):
 
 def _get_post_raw_content(post_id):
     """Raw (neredenderovaný) obsah postu, nebo None."""
-    resp = requests.get(
-        wp_publisher._api_url(f'posts/{post_id}'),
-        headers=wp_publisher._auth_headers(),
-        params={'context': 'edit', '_fields': 'id,content,link'},
-        timeout=15,
-    )
+    try:
+        resp = requests.get(
+            wp_publisher._api_url(f'posts/{post_id}'),
+            headers=wp_publisher._auth_headers(),
+            params={'context': 'edit', '_fields': 'id,content,link'},
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        log.warning("GET post %s chyba sítě: %s", post_id, e)
+        return None
     if resp.status_code != 200:
         log.warning("GET post %s selhal (%d)", post_id, resp.status_code)
         return None
-    return (resp.json().get('content') or {}).get('raw')
+    try:
+        return (resp.json().get('content') or {}).get('raw')
+    except ValueError:
+        log.warning("GET post %s neplatný JSON", post_id)
+        return None
 
 
 def _update_post_content(post_id, content, dry_run=False):
     if dry_run:
         log.info("[DRY RUN] update post %s (content %d znaků)", post_id, len(content))
         return True
-    resp = requests.post(
-        wp_publisher._api_url(f'posts/{post_id}'),
-        headers=wp_publisher._auth_headers(),
-        json={'content': content},
-        timeout=30,
-    )
+    try:
+        resp = requests.post(
+            wp_publisher._api_url(f'posts/{post_id}'),
+            headers=wp_publisher._auth_headers(),
+            json={'content': content},
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        log.warning("Update post %s chyba sítě: %s", post_id, e)
+        return False
     if resp.status_code not in (200, 201):
         log.warning("Update post %s selhal (%d): %s", post_id, resp.status_code, resp.text[:200])
         return False
@@ -85,6 +99,8 @@ def _has_youtube(content):
 
 def heal_entry(entry, dry_run=False):
     """Doplní YouTube embed do CZ i EN postu jednoho článku (pokud chybí)."""
+    if entry.get('short_news'):
+        return  # Krátká novinka smí obsahovat pouze ověřený odkaz pod perexem.
     game_name = entry.get('game_name') or ''
     title = entry.get('title') or ''
     # game_name == topic → analyzer žádnou reálnou hru neurčil; brand téma →
@@ -95,7 +111,9 @@ def heal_entry(entry, dry_run=False):
         return
 
     posts = {}  # post_id -> (lang, raw_content)
-    for pid, lang in ((entry.get('cs_post_id'), 'cs'), (entry.get('en_post_id'), 'en')):
+    cs_id = entry.get('cs_post_id') or entry.get('wp_post_cs')
+    en_id = entry.get('en_post_id') or entry.get('wp_post_en')
+    for pid, lang in ((cs_id, 'cs'), (en_id, 'en')):
         if not pid:
             continue
         raw = _get_post_raw_content(pid)
@@ -109,7 +127,7 @@ def heal_entry(entry, dry_run=False):
     if not posts:
         return
 
-    query = f"{game_name} official trailer 2026"
+    query = f"{game_name} official trailer {datetime.now().year}"
     log.info("— '%s' (posty %s): hledám video: %s", title, list(posts), query)
     video = youtube_embed.find_embeddable_video(query, game_name=game_name)
     if not video:
@@ -136,8 +154,9 @@ def main():
     entries = _published_since(args.since, args.limit)
     log.info("Kontroluji %d publikovaných článků od %s (dry_run=%s)",
              len(entries), args.since, args.dry_run)
-    for entry in entries:
-        heal_entry(entry, dry_run=args.dry_run)
+    with publish_pipeline.publish_lock(wait=True):
+        for entry in entries:
+            heal_entry(entry, dry_run=args.dry_run)
     log.info("Hotovo.")
 
 

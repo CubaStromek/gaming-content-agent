@@ -104,10 +104,14 @@ def query_by_run(run_id: str) -> List[Dict]:
         return []
     conn = get_db()
     try:
-        # data_json je JSON s polem run_id — používáme json_extract pro indexovaný lookup.
+        # Subquery s json_valid chrání json_extract před poškozeným JSONem.
         rows = conn.execute(
             "SELECT id, timestamp, action, topic, title, score, data_json "
-            "FROM publish_log "
+            "FROM ("
+            "  SELECT id, timestamp, action, topic, title, score, data_json "
+            "  FROM publish_log "
+            "  WHERE data_json IS NOT NULL AND json_valid(data_json)"
+            ") "
             "WHERE json_extract(data_json, '$.run_id') = ? "
             "ORDER BY timestamp ASC",
             (run_id,),
@@ -247,18 +251,20 @@ def query_scoring(days: int = 30) -> List[Dict]:
 
 
 def query_recent_runs(limit: int = 20) -> List[Dict]:
-    """Vrátí poslední N běhů (distinct run_id z data_json) s počty published/skipped/proposed."""
+    """Vrátí poslední N běhů (distinct neprázdné run_id z data_json) s počty."""
     conn = get_db()
     try:
-        # Najdi distinct run_ids — řazeno dle nejnovějšího timestampu v daném runu.
         rows = conn.execute(
             "SELECT json_extract(data_json, '$.run_id') AS run_id, "
             "MAX(timestamp) AS last_ts, "
             "SUM(CASE WHEN action = 'published' THEN 1 ELSE 0 END) AS published, "
             "SUM(CASE WHEN action = 'skipped' THEN 1 ELSE 0 END) AS skipped, "
             "SUM(CASE WHEN action = 'proposed' THEN 1 ELSE 0 END) AS proposed "
-            "FROM publish_log "
-            "WHERE json_extract(data_json, '$.run_id') IS NOT NULL "
+            "FROM ("
+            "  SELECT timestamp, action, data_json FROM publish_log "
+            "  WHERE data_json IS NOT NULL AND json_valid(data_json)"
+            ") "
+            "WHERE COALESCE(json_extract(data_json, '$.run_id'), '') != '' "
             "GROUP BY run_id "
             "ORDER BY last_ts DESC "
             "LIMIT ?",
@@ -276,3 +282,89 @@ def query_recent_runs(limit: int = 20) -> List[Dict]:
         ]
     finally:
         conn.close()
+
+
+def query_cost_summary(days: int = 30) -> Dict:
+    """Agreguje API náklady a rozpad short_news vs analýzy za posledních N dní."""
+    cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%S')
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT timestamp, data_json FROM publish_log "
+            "WHERE action = 'published' AND timestamp >= ? "
+            "ORDER BY timestamp ASC",
+            (cutoff,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    total_cost = 0.0
+    priced_count = 0
+    short_costs = []
+    analysis_costs = []
+    daily = defaultdict(float)
+
+    for row in rows:
+        try:
+            data = json.loads(row['data_json']) if row['data_json'] else {}
+        except (json.JSONDecodeError, TypeError):
+            continue
+        raw_cost = str(data.get('cost') or '').strip().lstrip('$')
+        try:
+            cost = float(raw_cost)
+        except ValueError:
+            continue
+        total_cost += cost
+        priced_count += 1
+        daily[row['timestamp'][:10]] += cost
+        if data.get('short_news'):
+            short_costs.append(cost)
+        else:
+            analysis_costs.append(cost)
+
+    return {
+        'days': days,
+        'published_count': len(rows),
+        'priced_count': priced_count,
+        'total_cost_usd': round(total_cost, 4),
+        'avg_cost_usd': round(total_cost / priced_count, 4) if priced_count else 0.0,
+        'short_news': {
+            'count': len(short_costs),
+            'total_usd': round(sum(short_costs), 4),
+            'avg_usd': round(sum(short_costs) / len(short_costs), 4) if short_costs else 0.0,
+        },
+        'analysis': {
+            'count': len(analysis_costs),
+            'total_usd': round(sum(analysis_costs), 4),
+            'avg_usd': round(sum(analysis_costs) / len(analysis_costs), 4) if analysis_costs else 0.0,
+        },
+        'daily': [{'date': d, 'cost_usd': round(c, 4)} for d, c in sorted(daily.items())],
+    }
+
+
+def query_failed_source_domains(days: int = 30, limit: int = 10) -> List[Dict]:
+    """Vrátí nejčastěji selhávající domény ze záznamů `failed_sources`."""
+    cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%S')
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT data_json FROM publish_log "
+            "WHERE timestamp >= ? AND data_json IS NOT NULL AND json_valid(data_json)",
+            (cutoff,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    counts: Dict[str, int] = defaultdict(int)
+    for row in rows:
+        try:
+            data = json.loads(row['data_json'])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for item in data.get('failed_sources') or []:
+            if isinstance(item, dict) and item.get('url'):
+                host = urlparse(item['url']).netloc
+                if host:
+                    counts[host] += 1
+    top = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+    return [{'domain': d, 'failures': c} for d, c in top]

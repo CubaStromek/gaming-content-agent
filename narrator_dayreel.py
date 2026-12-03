@@ -11,7 +11,7 @@ a caller spadne do silent módu.
 
 Env:
   ELEVENLABS_API_KEY — povinný
-  DAYREEL_VOICE_ID_CS — default OAAjJsQDvpg3sVjiLgyl
+  DAYREEL_VOICE_ID_CS — default XOgpjkYNnVH5W7ZAlLYg
   DAYREEL_VOICE_ID_EN — default DXFkLCBUTmvXpp2QwZjA
 """
 
@@ -233,10 +233,10 @@ def _duration(path: str) -> float:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, check=True, timeout=30,
         )
         return float(result.stdout.strip())
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, ValueError) as e:
         log.warning("ffprobe selhal pro %s: %s", path, e)
         return 0.0
 
@@ -258,12 +258,15 @@ def plan(articles: list, lang: str, date: str, force: bool = False) -> Optional[
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if (isinstance(data.get("sections"), list) and data.get("intro")
+            if (isinstance(data.get("sections"), list)
+                    and len(data["sections"]) == len(articles)
+                    and data.get("intro")
                     and data.get("outro")):
                 log.info("[%s] scénář načten z %s (existuje, nepřegeneruju)",
                          lang, path)
                 return data
-            log.warning("Existující scénář %s má neplatný formát, regeneruju.", path)
+            log.warning("Existující scénář %s má neplatný formát nebo jiný počet sekcí (%d != %d), regeneruju.",
+                        path, len(data.get("sections") or []), len(articles))
         except (OSError, json.JSONDecodeError) as e:
             log.warning("Existující scénář %s nečitelný (%s), regeneruju.", path, e)
 

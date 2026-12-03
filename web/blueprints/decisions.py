@@ -1,19 +1,20 @@
 """Decision Transparency API: /api/decisions/*.
 
-Read-only endpointy pro dashboard, který ukazuje, jaká témata pipeline navrhla
-a proč byla některá zahozena. Kombinuje data z `publish_log` (rozhodnutí)
-a `output/<run_id>/report.txt` (kompletní seznam navržených témat z Claude).
+Read-only endpointy pro dashboard, který ukazuje, jaká témata pipeline navrhla,
+proč byla některá zahozena, náklady za LLM a zdraví RSS zdrojů.
 """
 
+import json
 import os
-import re
 from typing import Optional
 
 from flask import Blueprint, request
 
 from web.auth import require_auth
-from web.helpers import json_response
+from web.helpers import json_response, safe_run_dir
 
+import feed_health
+import feed_manager
 import publish_log
 from article_writer import parse_topics_from_report
 from logger import setup_logger
@@ -27,12 +28,7 @@ OUTPUT_DIR = os.path.realpath(os.path.join(BASE_DIR, 'output'))
 
 
 def _safe_run_dir(run_id: str) -> Optional[str]:
-    if not re.match(r'^[\w\-]+$', run_id or ''):
-        return None
-    candidate = os.path.realpath(os.path.join(OUTPUT_DIR, run_id))
-    if os.path.commonpath([candidate, OUTPUT_DIR]) != OUTPUT_DIR:
-        return None
-    return candidate
+    return safe_run_dir(run_id, OUTPUT_DIR)
 
 
 def _parse_int(name: str, default: int, min_val: int = 1, max_val: int = 365) -> int:
@@ -57,13 +53,7 @@ def api_recent_runs():
 @decisions_bp.route('/api/decisions/run/<run_id>')
 @require_auth
 def api_decisions_for_run(run_id):
-    """Detail jednoho běhu: log entries + parsed topics z report.txt.
-
-    Vrací: {
-      run_id, decisions: [...publish_log entries], proposed_topics: [...],
-      report_text, articles_count
-    }
-    """
+    """Detail jednoho běhu: log entries + parsed topics z report.txt."""
     run_dir = _safe_run_dir(run_id)
     if run_dir is None:
         return json_response({'error': 'Invalid run_id'}), 400
@@ -81,12 +71,10 @@ def api_decisions_for_run(run_id):
         except Exception:
             log.exception("Selhalo čtení report.txt pro run %s", run_id)
 
-    # Articles count z articles.json (rss_scraper formát).
     articles_count = 0
     articles_path = os.path.join(run_dir, 'articles.json')
     if os.path.exists(articles_path):
         try:
-            import json
             with open(articles_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, dict):
@@ -134,4 +122,56 @@ def api_scoring():
     return json_response({
         'days': days,
         'points': publish_log.query_scoring(days=days),
+    })
+
+
+@decisions_bp.route('/api/decisions/health-costs')
+@require_auth
+def api_health_costs():
+    """Přehled nákladů (7d / 30d), nejčastěji blokovaných domén a zdraví RSS feedů."""
+    try:
+        costs_7d = publish_log.query_cost_summary(days=7)
+        costs_30d = publish_log.query_cost_summary(days=30)
+        failed_domains = publish_log.query_failed_source_domains(days=30, limit=8)
+    except Exception:
+        log.exception("Selhal dotaz na cost/failed_domains statistiky")
+        costs_7d = {}
+        costs_30d = {}
+        failed_domains = []
+
+    feeds_summary = {
+        'total': 0,
+        'enabled': 0,
+        'disabled': 0,
+        'auto_disabled': 0,
+        'auto_disabled_list': [],
+    }
+    try:
+        feeds = feed_manager.load_feeds()
+        health_map = feed_health.get_all_health()
+        feeds_summary['total'] = len(feeds)
+        for f in feeds:
+            if f.get('enabled', True):
+                feeds_summary['enabled'] += 1
+            else:
+                feeds_summary['disabled'] += 1
+            if f.get('auto_disabled'):
+                feeds_summary['auto_disabled'] += 1
+                h = health_map.get(f.get('name', ''), {})
+                feeds_summary['auto_disabled_list'].append({
+                    'id': f.get('id', ''),
+                    'name': f.get('name', ''),
+                    'url': f.get('url', ''),
+                    'auto_disabled_at': f.get('auto_disabled_at', ''),
+                    'consecutive_failures': h.get('consecutive_failures', 0),
+                    'last_error': h.get('last_error', ''),
+                })
+    except Exception:
+        log.exception("Selhalo načtení přehledu zdraví feedů")
+
+    return json_response({
+        'costs_7d': costs_7d,
+        'costs_30d': costs_30d,
+        'failed_domains_30d': failed_domains,
+        'feeds': feeds_summary,
     })

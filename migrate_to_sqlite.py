@@ -6,7 +6,6 @@ Migruje processed_articles.json, publish_log.jsonl a feed_health.json.
 
 import json
 import os
-import sys
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -114,7 +113,7 @@ def migrate_feed_health():
         count = 0
         for feed_name, entry in data.items():
             conn.execute(
-                """INSERT OR REPLACE INTO feed_health
+                """INSERT OR IGNORE INTO feed_health
                    (feed_name, consecutive_failures, total_success, total_failure, last_success, last_failure)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (

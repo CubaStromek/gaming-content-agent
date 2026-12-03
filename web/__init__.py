@@ -8,13 +8,33 @@ from flask import Flask
 
 def create_app():
     """Vytvoří a nakonfiguruje Flask aplikaci."""
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
     app = Flask(
         __name__,
         template_folder=os.path.join(os.path.dirname(__file__), 'templates'),
         static_folder=os.path.join(os.path.dirname(__file__), 'static'),
     )
+
+    # Limit velikosti těla requestu (12 MB — pokrývá 10 MB upload + multipart overhead)
+    app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024
+
+    @app.after_request
+    def _security_headers(response):
+        response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        response.headers.setdefault('X-Frame-Options', 'DENY')
+        response.headers.setdefault('Referrer-Policy', 'same-origin')
+        response.headers.setdefault(
+            'Content-Security-Policy',
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; "
+            "img-src 'self' https: blob: data:; "
+            "connect-src 'self'; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            "frame-ancestors 'none'",
+        )
+        return response
 
     # Register blueprints
     from web.blueprints.core import core_bp

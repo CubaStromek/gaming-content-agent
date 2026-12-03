@@ -8,6 +8,9 @@ import sys
 import io
 from datetime import datetime
 
+# Zajisti správný working directory při spuštění odkudkoliv
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
 # Fix pro Windows konzoli - UTF-8 encoding
 if sys.platform == 'win32':
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
@@ -109,7 +112,10 @@ def main():
 
     # 8. Uložení reportu
     log.info("💾 Ukládám report...")
-    file_manager.save_report(analysis, stats, run_dir, articles)
+    report_path = file_manager.save_report(analysis, stats, run_dir, articles)
+    if not report_path:
+        log.error("❌ Report se nepodařilo uložit — historii zpracovaných článků neukládám")
+        sys.exit(1)
 
     # 9. Uložení zpracovaných článků do historie
     log.info("💾 Ukládám zpracované články do historie...")
@@ -134,6 +140,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log.warning("⚠️  Agent přerušen uživatelem")
         sys.exit(0)
-    except Exception as e:
-        log.error("❌ Neočekávaná chyba: %s", e)
+    except Exception:
+        log.exception("❌ Neočekávaná chyba")
         sys.exit(1)

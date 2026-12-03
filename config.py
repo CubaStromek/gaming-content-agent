@@ -4,17 +4,19 @@ Načítá nastavení z .env souboru
 """
 
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 from logger import setup_logger
 
 log = setup_logger(__name__)
 
-# Načti .env soubor
-load_dotenv()
+# Načti .env soubor vždy z kořene projektu (nezávisle na aktuálním CWD)
+_PROJECT_ROOT = Path(__file__).resolve().parent
+load_dotenv(_PROJECT_ROOT / ".env")
 
 
-def _env_int(name: str, default: int) -> int:
-    """Bezpečné načtení int hodnoty z env.
+def _env_int(name: str, default: int, *, min_val: int = None, max_val: int = None) -> int:
+    """Bezpečné načtení int hodnoty z env s volitelnou kontrolou rozsahu.
 
     Překlep v .env (např. SMTP_PORT=58x7) nesmí shodit import celého modulu —
     zaloguje warning a vrátí default.
@@ -23,10 +25,15 @@ def _env_int(name: str, default: int) -> int:
     if raw is None or not raw.strip():
         return default
     try:
-        return int(raw.strip())
+        val = int(raw.strip())
     except ValueError:
         log.warning("⚠️  Neplatná hodnota %s=%r v .env — používám default %d", name, raw, default)
         return default
+    if (min_val is not None and val < min_val) or (max_val is not None and val > max_val):
+        log.warning("⚠️  Hodnota %s=%d mimo povolený rozsah (%s..%s) — používám default %d",
+                    name, val, min_val, max_val, default)
+        return default
+    return val
 
 # Claude API
 CLAUDE_API_KEY = os.getenv("CLAUDE_API_KEY", "")
@@ -84,11 +91,15 @@ THREADS_ACCESS_TOKEN = os.getenv("THREADS_ACCESS_TOKEN", "")
 SOCIAL_DRY_RUN = os.getenv("SOCIAL_DRY_RUN", "").lower() in ("1", "true", "yes")
 
 # Denní limit social media postů (ochrana proti banu za spam)
-SOCIAL_DAILY_LIMIT = _env_int("SOCIAL_DAILY_LIMIT", 3)
+SOCIAL_DAILY_LIMIT = _env_int("SOCIAL_DAILY_LIMIT", 3, min_val=1)
 
 # Náhodný delay před social postem (sekundy) — aby to nevypadalo jako bot
-SOCIAL_DELAY_MIN = _env_int("SOCIAL_DELAY_MIN", 60)
-SOCIAL_DELAY_MAX = _env_int("SOCIAL_DELAY_MAX", 300)
+SOCIAL_DELAY_MIN = _env_int("SOCIAL_DELAY_MIN", 60, min_val=0)
+SOCIAL_DELAY_MAX = _env_int("SOCIAL_DELAY_MAX", 300, min_val=0)
+if SOCIAL_DELAY_MIN > SOCIAL_DELAY_MAX:
+    log.warning("⚠️  SOCIAL_DELAY_MIN (%d) > SOCIAL_DELAY_MAX (%d) — prohazuji",
+                SOCIAL_DELAY_MIN, SOCIAL_DELAY_MAX)
+    SOCIAL_DELAY_MIN, SOCIAL_DELAY_MAX = SOCIAL_DELAY_MAX, SOCIAL_DELAY_MIN
 
 def is_wp_configured():
     return bool(WP_URL and WP_USER and WP_APP_PASSWORD)
@@ -139,12 +150,15 @@ ANALYSIS_MODEL = os.getenv("ANALYSIS_MODEL", "claude-haiku-5-5")
 DEDUP_MODEL = os.getenv("DEDUP_MODEL", "claude-haiku-5-5")
 
 # Maximální délka summary při scrapování RSS (znaky)
-SUMMARY_MAX_LENGTH = _env_int("SUMMARY_MAX_LENGTH", 500)
+SUMMARY_MAX_LENGTH = _env_int("SUMMARY_MAX_LENGTH", 500, min_val=100)
 
 # Async RSS scraping
-FEED_TIMEOUT = _env_int("FEED_TIMEOUT", 15)
-MAX_CONCURRENT_FEEDS = _env_int("MAX_CONCURRENT_FEEDS", 8)
-MAX_CONCURRENT_PER_DOMAIN = _env_int("MAX_CONCURRENT_PER_DOMAIN", 2)
+FEED_TIMEOUT = _env_int("FEED_TIMEOUT", 15, min_val=1)
+MAX_CONCURRENT_FEEDS = _env_int("MAX_CONCURRENT_FEEDS", 8, min_val=1)
+MAX_CONCURRENT_PER_DOMAIN = _env_int("MAX_CONCURRENT_PER_DOMAIN", 2, min_val=1)
+
+# Retence lokálních výstupů (output/ run složky a fb-posts, dny; 0 = nemazat)
+OUTPUT_RETENTION_DAYS = _env_int("OUTPUT_RETENTION_DAYS", 30, min_val=0)
 
 # Dashboard autentizace (volitelný bearer token, POVINNÝ v produkci)
 DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN", "")

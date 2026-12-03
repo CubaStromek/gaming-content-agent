@@ -3,7 +3,7 @@ Pydantic modely pro strukturované výstupy z Claude API.
 Fáze 1: Nahrazení regex parsování strukturovanými výstupy (tool_use).
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List
 
 # Jediný zdroj pravdy pro povolené status tagy (WP meta gameinfo_status_tag).
@@ -45,6 +45,12 @@ class Topic(BaseModel):
     seo_keywords: str = Field(description="SEO klíčová slova oddělená čárkou")
     game_name: str = Field(default="N/A", description="Anglický název hlavní hry, nebo N/A")
     status_tag: str = Field(default="news", description="Typ článku: news, update, leak, critical, success, indie, review, trailer, rumor, info, finance, tema, preview")
+
+    @field_validator('status_tag', mode='before')
+    @classmethod
+    def _validate_status_tag(cls, v):
+        tag = str(v or 'news').lower().strip()
+        return tag if tag in VALID_STATUS_TAGS else 'news'
 
 
 class AnalysisResult(BaseModel):

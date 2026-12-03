@@ -41,6 +41,9 @@ secrets/
 data/
 logs/
 *.log
+*.lock
+.publish.lock
+scratchpad_run.log
 cache/
 *.db
 *.sqlite
@@ -49,6 +52,9 @@ cache/
 # Output soubory agenta
 output/
 processed_articles.json
+custom_feeds.json
+feed_health.json
+publish_log.jsonl
 
 # OS
 .DS_Store

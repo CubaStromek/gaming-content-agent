@@ -9,18 +9,20 @@
 
 ## Přehled projektu
 
-Automatizovaný systém pro české gaming bloggery. Monitoruje herní weby (~23 RSS feedů, viz `config.RSS_FEEDS` + `custom_feeds.json`), analyzuje trendy Claude AI (Haiku 5.5), posílá denní reporty emailem.
+Automatizovaný systém pro český gaming web GAMEfo.cz. Monitoruje herní weby (~20 RSS feedů, viz `config.RSS_FEEDS` + `custom_feeds.json`), analyzuje trendy přes Claude AI (Haiku 5.5), generuje CZ+EN články a publikuje je na WordPress.
 
 ```
-RSS Feeds → rss_scraper.py → claude_analyzer.py → email_sender.py
-                  ↓
-           JSON/CSV (output/) → web_app.py (Flask :5000)
+RSS Feeds → rss_scraper.py → claude_analyzer.py → topic_relevance / topic_dedup
+                                                        ↓
+                             article_writer.py → publish_pipeline.py → WordPress + Social
+                                                        ↓
+                             SQLite (data/gamefo.db) + output/ → web_app.py (Flask :5000)
 ```
 
-- **Spuštění:** `python main.py` (pipeline) nebo `python web_app.py` (web UI)
-- **Deduplikace:** `processed_articles.json` — filtruje nové články, čistí po 30 dnech
-- **Modely:** analýza a dedup Haiku 5.5 (od 8. 10. 2026; parametry podle generace modelu v `llm_params.py`) · český článek Opus 5 (`ARTICLE_MODEL`) · anglická lokalizace Sonnet 4.6 (`TRANSLATION_MODEL`)
-- **Náklady:** ~$0.02–0.06/běh analýzy, ~$0.16 za vygenerovaný článek (CZ Opus 5 + EN Sonnet, měřeno 16. 8. 2026 při teplé cache)
+- **Spuštění:** `python auto_publish.py` (autopublish), `python main.py` (report), nebo `python web_app.py` (web UI, v1.2)
+- **Deduplikace a historie:** SQLite `data/gamefo.db` (`processed_articles`, `publish_log`, `feed_health`, `social_posts`, `cleanup_log`) — čistí po 30 dnech
+- **Modely:** analýza, relevance a dedup Haiku 5.5 (parametry a centrální ceník v `llm_params.py`) · český článek Opus 5 (`ARTICLE_MODEL`, `effort=low`) · anglická lokalizace Sonnet 4.6 (`TRANSLATION_MODEL`)
+- **Náklady:** ~$0.07/článek u krátkých novinek (`short_news`), ~$0.16 u delších analýz (CZ Opus 5 + EN Sonnet 4.6)
 
 ---
 
@@ -106,15 +108,16 @@ python /Users/openclaw/AI-Projects/gaming-content-agent/manual_article.py \
 |----------|---------|-------|
 | `--topic` | ano | Popis tématu článku |
 | `--sources` | ano | Zdrojové URL oddělené čárkou (min 1, max 5) |
-| `--game-name` | ne | Název hry (default = topic). Použito pro IGDB obrázek, SEO, social media. **Téma o platformě/značce bez konkrétní hry** (PlayStation, Xbox, Steam Deck, Steam Machine, Sony, Microsoft, Valve…): zadej brand (`--game-name "PlayStation"`) nebo `--game-name "N/A"` — jinak jde do IGDB celý topic a featured image bude náhodný screenshot cizí hry |
+| `--game-name` | ne | Název konkrétní hry pro IGDB/YouTube/SEO (default = `N/A`, tj. bez konkrétní hry — bezpečné pro témata o značkách/platformách). Pro konkrétní hru vždy zadej název, např. `--game-name "Gothic"` |
 | `--title` | ne | Vlastní CZ titulek (jinak vygeneruje Claude) |
+| `--length` | ne | `short` = novinka 150–300 slov podle `news_prompts.py` (výchozí pro zprávy), `medium` = analýza 700–1000 slov, `long` = 1200–1800 slov (výchozí pro ruční `tema`, `review`, `preview`). |
 | `--seo-keywords` | ne | SEO klíčová slova oddělená čárkou |
 | `--status-tag` | ne | news, update, leak, critical, success, indie, review, trailer, rumor, info, finance, tema, preview |
 | `--category` | ne | Podrubrika Zpráv/News: aaa, indie, playstation, microsoft, nintendo, valve, technologie, ekonomika, mimoherni, cesko-slovensko. Bez zadání vybere Claude automaticky při psaní článku (metadata řádek RUBRIKA); zadaná hodnota LLM klasifikaci přebije. Mapování na WP category ID: `models.SUBCATEGORY_IDS` |
 
 ### Pipeline
 
-`Zdroje → article_writer (CZ+EN) → YouTube embed → IGDB obrázek / brand logo → WordPress publish → FB post obrázky → Social media (X.com, FB, Threads)`
+`Zdroje → WP pre-flight → article_writer (CZ+EN + QA gate) → internal_linking → YouTube embed → IGDB obrázek / brand logo → WordPress publish → FB post obrázky → Social media (X.com, FB)`
 
 ### Příklad z Telegramu
 

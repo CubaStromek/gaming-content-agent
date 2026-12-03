@@ -17,6 +17,13 @@ import argparse
 import os
 from PIL import Image, ImageDraw, ImageFont
 
+try:
+    from logger import setup_logger
+    log = setup_logger(__name__)
+except Exception:
+    import logging
+    log = logging.getLogger(__name__)
+
 # --- Paths ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BG_PATH = os.path.join(SCRIPT_DIR, "FB_LAYOUT_pozadi.png")
@@ -40,7 +47,7 @@ THUMB_MARGIN_X = 55
 THUMB_TOP = 115  # below top guide line
 THUMB_BOTTOM = 510  # well above separator area
 THUMB_W = CANVAS_W - (THUMB_MARGIN_X * 2)  # 830px
-THUMB_H = THUMB_BOTTOM - THUMB_TOP  # 480px
+THUMB_H = THUMB_BOTTOM - THUMB_TOP  # 395px
 
 # Logo: centered at top, partially overlapping thumbnail
 LOGO_DISPLAY_W = 140  # width on canvas
@@ -65,8 +72,8 @@ SUBTITLE_COLOR = (255, 230, 0)
 
 def load_and_scale_preserving_alpha(path, target_width):
     """Load a transparent PNG and scale it proportionally."""
-    img = Image.open(path).convert("RGBA")
-    # Crop to content bounding box first
+    with Image.open(path) as src:
+        img = src.convert("RGBA")
     bbox = img.getbbox()
     if bbox:
         img = img.crop(bbox)
@@ -146,10 +153,12 @@ def generate_fb_post(thumbnail_path, title, subtitle="", output_path=None):
     """Generate a Facebook post image."""
 
     # LAYER 1: Background
-    canvas = Image.open(BG_PATH).convert("RGBA")
+    with Image.open(BG_PATH) as bg_src:
+        canvas = bg_src.convert("RGBA")
 
     # LAYER 2: Thumbnail (cover fit + center crop)
-    thumb = Image.open(thumbnail_path).convert("RGB")
+    with Image.open(thumbnail_path) as thumb_src:
+        thumb = thumb_src.convert("RGB")
     thumb_ratio = thumb.width / thumb.height
     target_ratio = THUMB_W / THUMB_H
 
@@ -182,16 +191,17 @@ def generate_fb_post(thumbnail_path, title, subtitle="", output_path=None):
     draw = ImageDraw.Draw(canvas)
     next_y = TEXT_START_Y
 
-    # Title (game name, white, centered, wrapped)
+    # Rezervuj spodní pás pro subtitle, aby ho dlouhý title nevytlačil mimo plátno
+    title_max_y = TEXT_BOTTOM_Y - (95 if subtitle else 0)
+
     if title:
         next_y = _draw_wrapped_text(
             draw, title.upper(), FONT_PATH,
             TITLE_FONT_SIZE, TITLE_MIN_FONT_SIZE,
-            TEXT_MAX_W, TEXT_BOTTOM_Y, TEXT_START_Y, TITLE_COLOR,
+            TEXT_MAX_W, title_max_y, TEXT_START_Y, TITLE_COLOR,
         )
-        next_y += 8  # gap between title and subtitle
+        next_y += 8
 
-    # Subtitle (article headline, yellow, centered, wrapped)
     if subtitle:
         _draw_wrapped_text(
             draw, subtitle.upper(), FONT_PATH,
@@ -204,8 +214,11 @@ def generate_fb_post(thumbnail_path, title, subtitle="", output_path=None):
         base = os.path.splitext(os.path.basename(thumbnail_path))[0]
         output_path = os.path.join(SCRIPT_DIR, f"fb_post_{base}.png")
 
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     canvas.save(output_path, "PNG")
-    print(f"FB post vygenerován: {output_path}")
+    log.info("FB post vygenerován: %s", output_path)
     return output_path
 
 

@@ -2,7 +2,7 @@
  *
  * Načítá data z /api/decisions/* a vykresluje:
  *  - Decision header + per-topic karty (verdikt, virality, dedup match, failed sources)
- *  - Trends — daily stacked bars (published/skipped) + line avg virality
+ *  - Trends — daily stacked bars (published/skipped) + line avg virality + LLM costs & feed health
  *  - Skoring — scatter virality × verdikt
  *
  * Frontend předpokládá, že auth_bootstrap.js doplnil Bearer token do fetch().
@@ -10,7 +10,6 @@
 
 (function () {
     let currentRunId = null;
-    let runsListLoaded = false;
 
     function escapeHtml(s) {
         if (s == null) return '';
@@ -18,7 +17,8 @@
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;');
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     // ── Tab switching ───────────────────────────────────────────────────────
@@ -48,7 +48,8 @@
             .then(data => {
                 if (data.runs && data.runs.length > 0) return data.runs[0].run_id;
                 return null;
-            });
+            })
+            .catch(() => null);
     }
 
     function loadRunDecisions(runId) {
@@ -73,10 +74,9 @@
         const decisions = data.decisions || [];
         const proposed = data.proposed_topics || [];
 
-        // Najdi „proposed" log entry pro RSS count, fallback na articles_count.
         const proposedEntry = decisions.find(d => d.action === 'proposed');
-        const rssCount = (proposedEntry && proposedEntry.data && proposedEntry.data.rss_articles_count)
-            || data.articles_count || 0;
+        const rssCount = Number((proposedEntry && proposedEntry.data && proposedEntry.data.rss_articles_count)
+            || data.articles_count) || 0;
 
         const published = decisions.filter(d => d.action === 'published').length;
         const skipped = decisions.filter(d => d.action === 'skipped').length;
@@ -102,8 +102,6 @@
             <div class="dh-runid">run_id: ${escapeHtml(data.run_id)}</div>
         `;
 
-        // Postav per-topic verdict mapu — proposed_topics je single source of truth
-        // pro virality / hook (z report.txt). Decisions říká, jak to dopadlo.
         const verdictByTopic = {};
         for (const d of decisions) {
             if (d.action === 'proposed') continue;
@@ -118,8 +116,6 @@
             cards.push(renderTopicCard(topic, verdict));
         }
 
-        // Témata, která NEJSOU v report.txt, ale jsou v decisions (např. dedup
-        // skipy, kde Claude navrhl jiný název) — přidej fallbackové karty.
         const proposedKeys = new Set(proposed.map(t => (t.topic || '').toLowerCase()));
         for (const d of decisions) {
             if (d.action === 'proposed') continue;
@@ -133,7 +129,7 @@
     }
 
     function renderTopicCard(topic, verdict) {
-        const virality = topic.virality_score || (verdict && verdict.score) || 0;
+        const virality = Number(topic.virality_score || (verdict && verdict.score)) || 0;
         const verdictClass = verdict
             ? (verdict.action === 'published' ? 'verdict-published' : 'verdict-skipped')
             : 'verdict-pending';
@@ -152,10 +148,11 @@
         if (verdict && verdict.data && verdict.data.dedup_match) {
             const m = verdict.data.dedup_match;
             const ts = (m.timestamp || '').slice(0, 16).replace('T', ' ');
+            const simVal = Number(m.sim_score) || 0;
             dedupHtml = `
               <div class="dedup-match">
                 Podobné: „${escapeHtml(m.topic)}" (${escapeHtml(ts)})<br>
-                <span class="sim">sim ${(m.sim_score || 0).toFixed(2)}</span> · ${escapeHtml(m.match_type || '')}
+                <span class="sim">sim ${simVal.toFixed(2)}</span> · ${escapeHtml(m.match_type || '')}
               </div>`;
         }
 
@@ -172,7 +169,7 @@
           <div class="topic-card ${verdictClass}">
             <div class="topic-virality">
               <div class="num">${virality}</div>
-              <div class="bar"><div class="bar-fill" style="width:${Math.min(100, virality)}%;"></div></div>
+              <div class="bar"><div class="bar-fill" style="width:${Math.min(100, Math.max(0, virality))}%;"></div></div>
             </div>
             <div class="topic-main">
               <div class="topic-title">${escapeHtml(topic.title || topic.topic)}</div>
@@ -196,20 +193,128 @@
 
     function formatTs(ts) {
         if (!ts) return '—';
-        // 2026-05-10T14:05:21 → 10.05 14:05
         const m = ts.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
         if (!m) return ts;
         return `${m[3]}.${m[2]} ${m[4]}:${m[5]}`;
     }
 
-    // ── Trends canvas ───────────────────────────────────────────────────────
+    // ── Trends canvas + Health & Costs ──────────────────────────────────────
     function loadTrends() {
         Promise.all([
             fetch('/api/decisions/timeline?days=14').then(r => r.json()),
             fetch('/api/decisions/skip-reasons?days=30&limit=3').then(r => r.json()),
-        ]).then(([timeline, reasons]) => {
+            fetch('/api/decisions/health-costs').then(r => r.json()),
+        ]).then(([timeline, reasons, healthCosts]) => {
             drawTimeline(timeline.buckets || []);
             renderSkipReasons(reasons.reasons || {});
+            renderHealthCosts(healthCosts || {});
+        }).catch(err => {
+            const el = document.getElementById('healthCostsBody');
+            if (el) el.textContent = 'Chyba při načítání: ' + err.message;
+        });
+    }
+
+    function loadSidebarCostSummary() {
+        fetch('/api/decisions/health-costs')
+            .then(r => r.json())
+            .then(data => {
+                const el = document.getElementById('sidebarCostSummary');
+                if (!el || !data || !data.costs_30d) return;
+                const c30 = data.costs_30d;
+                const total = Number(c30.total_cost_usd) || 0;
+                const count = Number(c30.published_count) || 0;
+                const avg = Number(c30.avg_cost_usd) || 0;
+                const autoOff = (data.feeds && data.feeds.auto_disabled) || 0;
+                let text = `$${total.toFixed(2)} (${count} čl., ø $${avg.toFixed(3)})`;
+                if (autoOff > 0) {
+                    text += ` · ⚠ ${autoOff} auto-off`;
+                }
+                el.textContent = text;
+            })
+            .catch(() => {});
+    }
+
+    function renderHealthCosts(data) {
+        const wrap = document.getElementById('healthCostsBody');
+        if (!wrap) return;
+        const c30 = data.costs_30d || {};
+        const c7 = data.costs_7d || {};
+        const feeds = data.feeds || {};
+        const domains = data.failed_domains_30d || [];
+        const autoDisabledList = feeds.auto_disabled_list || [];
+
+        const shortInfo = c30.short_news || { count: 0, total_usd: 0, avg_usd: 0 };
+        const analysisInfo = c30.analysis || { count: 0, total_usd: 0, avg_usd: 0 };
+
+        let html = `
+          <div class="hc-grid">
+            <div class="hc-card">
+              <div class="hc-val">$${(Number(c30.total_cost_usd) || 0).toFixed(2)}</div>
+              <div class="hc-sub">30 dní (${Number(c30.published_count) || 0} čl. · ø $${(Number(c30.avg_cost_usd) || 0).toFixed(3)})</div>
+            </div>
+            <div class="hc-card">
+              <div class="hc-val">$${(Number(c7.total_cost_usd) || 0).toFixed(2)}</div>
+              <div class="hc-sub">7 dní (${Number(c7.published_count) || 0} čl. · ø $${(Number(c7.avg_cost_usd) || 0).toFixed(3)})</div>
+            </div>
+            <div class="hc-card">
+              <div class="hc-val">${Number(shortInfo.count) || 0} / ${Number(analysisInfo.count) || 0}</div>
+              <div class="hc-sub">Short ($${(Number(shortInfo.avg_usd) || 0).toFixed(3)}) vs Analýza ($${(Number(analysisInfo.avg_usd) || 0).toFixed(3)})</div>
+            </div>
+            <div class="hc-card">
+              <div class="hc-val">${Number(feeds.enabled) || 0}/${Number(feeds.total) || 0}</div>
+              <div class="hc-sub">Aktivní feedy (auto-off: ${Number(feeds.auto_disabled) || 0})</div>
+            </div>
+          </div>`;
+
+        if (autoDisabledList.length) {
+            html += `<div style="margin-bottom:0.8rem;"><div class="dh-meta-label">Auto-vypnuté RSS feedy</div><div class="hc-sublist">`;
+            for (const f of autoDisabledList) {
+                html += `
+                  <div class="hc-row">
+                    <span><strong>${escapeHtml(f.name)}</strong> — ${escapeHtml(f.last_error || f.url)}</span>
+                    <button class="feed-btn feed-btn-restore hc-restore-btn" data-feed-id="${escapeHtml(f.id)}">TEST &amp; RESTORE</button>
+                  </div>`;
+            }
+            html += `</div></div>`;
+        }
+
+        if (domains.length) {
+            html += `<div><div class="dh-meta-label">Nejčastěji blokované / selhávající domény (30d)</div><div class="hc-sublist">`;
+            for (const d of domains) {
+                html += `
+                  <div class="hc-row">
+                    <span>${escapeHtml(d.domain)}</span>
+                    <strong style="color:#fca5a5;">${Number(d.failures) || 0}×</strong>
+                  </div>`;
+            }
+            html += `</div></div>`;
+        }
+
+        wrap.innerHTML = html;
+
+        wrap.querySelectorAll('.hc-restore-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const feedId = btn.dataset.feedId;
+                btn.disabled = true;
+                btn.textContent = 'TESTING...';
+                fetch('/api/feeds/' + encodeURIComponent(feedId) + '/test-restore', { method: 'POST' })
+                    .then(r => r.json())
+                    .then(res => {
+                        if (res.restored) {
+                            btn.textContent = 'RESTORED (' + (res.entries || 0) + ')';
+                            loadTrends();
+                            loadSidebarCostSummary();
+                            if (typeof window.loadFeeds === 'function') window.loadFeeds();
+                        } else {
+                            btn.disabled = false;
+                            btn.textContent = 'FAIL: ' + (res.error || 'error').slice(0, 24);
+                        }
+                    })
+                    .catch(err => {
+                        btn.disabled = false;
+                        btn.textContent = 'ERR';
+                    });
+            });
         });
     }
 
@@ -233,10 +338,9 @@
         const barW = plotW / buckets.length * 0.65;
         const slot = plotW / buckets.length;
 
-        const maxY = Math.max(1, ...buckets.map(b => b.published + b.skipped));
+        const maxY = Math.max(1, ...buckets.map(b => (Number(b.published) || 0) + (Number(b.skipped) || 0)));
         const yScale = plotH / maxY;
 
-        // Y axis lines
         ctx.strokeStyle = 'rgba(255,255,255,0.06)';
         ctx.fillStyle = '#6b7280';
         ctx.font = '10px JetBrains Mono';
@@ -246,35 +350,33 @@
             ctx.fillText(String(Math.round((i / 4) * maxY)), 10, y + 3);
         }
 
-        // Bars
         buckets.forEach((b, i) => {
+            const pub = Number(b.published) || 0;
+            const skip = Number(b.skipped) || 0;
             const x = padL + i * slot + (slot - barW) / 2;
-            const totalH = (b.published + b.skipped) * yScale;
-            const pubH = b.published * yScale;
-            const skipH = b.skipped * yScale;
+            const totalH = (pub + skip) * yScale;
+            const pubH = pub * yScale;
+            const skipH = skip * yScale;
 
-            // skipped (top)
             ctx.fillStyle = '#f87171';
             ctx.fillRect(x, padT + plotH - totalH, barW, skipH);
-            // published (bottom)
             ctx.fillStyle = '#4ade80';
             ctx.fillRect(x, padT + plotH - pubH, barW, pubH);
 
-            // Date label
             ctx.fillStyle = '#9ca3af';
-            ctx.fillText(b.date.slice(5), x, padT + plotH + 14);
+            ctx.fillText((b.date || '').slice(5), x, padT + plotH + 14);
         });
 
-        // Avg virality line
         const maxV = 100;
         ctx.strokeStyle = '#fbbf24';
         ctx.lineWidth = 2;
         ctx.beginPath();
         let started = false;
         buckets.forEach((b, i) => {
-            if (!b.avg_virality) return;
+            const avgV = Number(b.avg_virality) || 0;
+            if (!avgV) return;
             const x = padL + i * slot + slot / 2;
-            const y = padT + plotH - (b.avg_virality / maxV) * plotH;
+            const y = padT + plotH - (avgV / maxV) * plotH;
             if (!started) { ctx.moveTo(x, y); started = true; }
             else ctx.lineTo(x, y);
         });
@@ -294,14 +396,14 @@
             return `
               <div class="skip-reason-row">
                 <div class="reason">${escapeHtml(reason)}</div>
-                <div class="count">${info.count}</div>
+                <div class="count">${Number(info.count) || 0}</div>
                 <div class="examples">${ex || '—'}</div>
               </div>`;
         }).join('');
     }
 
     // ── Scoring scatter ─────────────────────────────────────────────────────
-    let scoringPoints = []; // [{x, y, data}, ...] — pro hover lookup
+    let scoringPoints = [];
 
     function loadScoring() {
         fetch('/api/decisions/scoring?days=30')
@@ -309,7 +411,8 @@
             .then(data => {
                 drawScoring(data.points || []);
                 initScoringHover();
-            });
+            })
+            .catch(() => {});
     }
 
     function drawScoring(points) {
@@ -344,8 +447,9 @@
 
         const slot = plotW / Math.max(points.length, 1);
         points.forEach((p, i) => {
+            const score = Number(p.virality_score) || 0;
             const x = padL + i * slot + slot / 2;
-            const y = padT + plotH - (p.virality_score / 100) * plotH;
+            const y = padT + plotH - (score / 100) * plotH;
             ctx.fillStyle = (p.action === 'published') ? '#4ade80' : '#f87171';
             ctx.beginPath();
             ctx.arc(x, y, 4, 0, Math.PI * 2);
@@ -364,7 +468,7 @@
         tip = document.createElement('div');
         tip.id = 'scoringTooltip';
         Object.assign(tip.style, {
-            position: 'absolute',
+            position: 'fixed',
             display: 'none',
             background: 'rgba(17,24,39,0.96)',
             border: '1px solid rgba(255,255,255,0.12)',
@@ -393,8 +497,6 @@
         canvas.addEventListener('mousemove', e => {
             if (!scoringPoints.length) return;
             const rect = canvas.getBoundingClientRect();
-            // Canvas má width=900 (atribut) ale je rendrovaný responsivně —
-            // přepočet poměru je nutný.
             const scaleX = canvas.width / rect.width;
             const scaleY = canvas.height / rect.height;
             const cx = (e.clientX - rect.left) * scaleX;
@@ -412,7 +514,7 @@
                 const verdictColor = d.action === 'published' ? '#86efac' : '#fca5a5';
                 tip.innerHTML = `
                     <div style="font-weight:600;margin-bottom:0.25rem;">${escapeHtml(d.topic)}</div>
-                    <div>virality <strong style="color:#fbbf24;">${d.virality_score}</strong></div>
+                    <div>virality <strong style="color:#fbbf24;">${Number(d.virality_score) || 0}</strong></div>
                     <div style="color:${verdictColor};">${escapeHtml(d.action)}${d.reason ? ' · ' + escapeHtml(d.reason) : ''}</div>
                     <div style="color:#6b7280;margin-top:0.2rem;">${escapeHtml(ts)}</div>
                 `;
@@ -429,10 +531,9 @@
     // ── Init ────────────────────────────────────────────────────────────────
     function initDecisionView() {
         pickLatestRun().then(loadRunDecisions);
+        loadSidebarCostSummary();
     }
 
-    // Hook do existující historie — pokud uživatel klikne na run_id v sidebaru,
-    // přepneme do Decision view a načteme jeho rozhodnutí.
     window.loadRunDecisionsFromHistory = function (runId) {
         switchView('decision');
         loadRunDecisions(runId);

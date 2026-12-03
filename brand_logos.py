@@ -37,11 +37,6 @@ BRAND_LOGOS = {
     'summer game fest': 11495,
 }
 
-# Značky bez loga v media library. Prázdné — každý keyword níž má své logo.
-# Až přibude keyword pro značku bez ID, patří sem (resolve_brand_logo ji pak
-# přeskočí místo pádu).
-PENDING_BRAND_LOGOS = ()
-
 # Keyword → brand key. Multi-word keys are checked as substrings; single-word
 # keys are matched as whole tokens to avoid e.g. "ea" matching "team".
 _KEYWORD_TO_BRAND = {
@@ -81,7 +76,6 @@ _KEYWORD_TO_BRAND = {
     'switch': 'nintendo',
     'nintendo switch': 'nintendo',
     'pokemon': 'pokemon',
-    'pokémon': 'pokemon',
     'pokemon company': 'pokemon',
     'blizzard': 'blizzard',
     'blizzard entertainment': 'blizzard',
@@ -97,14 +91,18 @@ _KEYWORD_TO_BRAND = {
 _MULTI_WORD = [(kw, brand) for kw, brand in _KEYWORD_TO_BRAND.items() if ' ' in kw]
 _SINGLE_WORD = {kw: brand for kw, brand in _KEYWORD_TO_BRAND.items() if ' ' not in kw}
 
-# Tokens that may appear in a game_name that is *itself* a brand/platform topic
-# ("PlayStation 5 Pro", "Xbox Series X", "Steam Deck") without disqualifying it
-# from the strict brand-first match.
-_BRAND_TOKENS = {tok for kw in _KEYWORD_TO_BRAND for tok in kw.split()}
-_GENERIC_TOKENS = {
-    'plus', 'pro', 'slim', 'series', 'x', 's', 'one', 'deck', 'game', 'pass',
+# Přesné brand prefixy (seřazené od nejdelších) — nerozbíjíme víceslovné názvy
+# na samostatná běžná slova ("red", "sports", "games", "switch"), jinak by
+# skutečné hry "Pokémon Red" nebo "Nintendo Switch Sports" padaly do strict gate.
+_STRICT_BRAND_PHRASES = sorted(
+    (tuple(kw.split()) for kw in _KEYWORD_TO_BRAND),
+    key=len,
+    reverse=True,
+)
+_GENERIC_SUFFIX_TOKENS = {
+    'plus', 'pro', 'slim', 'series', 'one', 'deck', 'pass',
     'store', 'network', 'direct', 'live', 'machine', 'frame', 'controller',
-    'vr', 'vr2', 'portal', 'edition',
+    'vr', 'vr2', 'portal', 'edition', 'oled', 'lite',
 }
 
 
@@ -120,18 +118,36 @@ def resolve_brand_logo_strict(game_name: str) -> Optional[int]:
     """Return brand logo media ID only when game_name IS the brand/platform itself.
 
     Used as a brand-first gate before the IGDB search: "Steam", "PlayStation 5",
-    "Xbox Game Pass" → logo; "Microsoft Flight Simulator" → None (a real game
-    that merely contains a brand token must keep its IGDB image).
+    "Xbox Game Pass" → logo; "Microsoft Flight Simulator", "Pokémon Red",
+    "Nintendo Switch Sports" → None (real games must keep their IGDB artwork).
     """
     norm = _normalize(game_name)
-    tokens = re.findall(r'[a-z0-9]+', norm)
+    tokens = tuple(re.findall(r'[a-z0-9]+', norm))
     if not tokens:
         return None
-    for tok in tokens:
-        if tok.isdigit() or tok in _BRAND_TOKENS or tok in _GENERIC_TOKENS:
+
+    # Celý název musí být složený z jednoho nebo více celých brand frází
+    # + volitelných hardwarových/službových suffixů nebo čísel (např. "PlayStation 5 Pro").
+    i = 0
+    matched_brand = False
+    while i < len(tokens):
+        step = 0
+        for phrase in _STRICT_BRAND_PHRASES:
+            n = len(phrase)
+            if tokens[i:i + n] == phrase:
+                step = n
+                matched_brand = True
+                break
+        if step:
+            i += step
+            continue
+        tok = tokens[i]
+        if matched_brand and (tok.isdigit() or tok in _GENERIC_SUFFIX_TOKENS):
+            i += 1
             continue
         return None
-    return resolve_brand_logo(game_name)
+
+    return resolve_brand_logo(game_name) if matched_brand else None
 
 
 def resolve_brand_logo(*texts) -> Optional[int]:

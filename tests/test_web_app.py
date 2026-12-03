@@ -14,7 +14,7 @@ class TestHealthcheck:
         data = json.loads(resp.data)
         assert data['status'] == 'ok'
         assert 'uptime' in data
-        assert data['version'] == '1.0'
+        assert data['version'] == '1.2'
 
 
 class TestIndex:
@@ -33,6 +33,21 @@ class TestStatus:
 
 
 class TestHistory:
+    def test_reopen_article_keeps_titles_format_and_current_translation(self, tmp_path, app_client):
+        from web.blueprints.articles import _save_article_result
+        run_dir = tmp_path / 'output' / 'run'
+        run_dir.mkdir()
+        (run_dir / 'article_0_cs.html').write_text('<p>Archiv.</p>')
+        assert app_client.get('/articles/run/0').get_json() == {'cs': '<p>Archiv.</p>'}
+        result = {'short_news': True, 'corrected_title': 'Nový titulek', 'en_title': 'New title',
+                  'cs': '<p>Perex.</p>', 'en': '<p>Lead.</p>'}
+        _save_article_result(run_dir, 0, result)
+        assert app_client.get('/articles/run/0').get_json() == result
+        result.update(en='', en_title='')
+        _save_article_result(run_dir, 0, result)
+        assert app_client.get('/articles/run/0').get_json() == result
+        assert not (run_dir / 'article_0_en.html').exists()
+
     def test_returns_runs(self, app_client):
         resp = app_client.get('/history')
         assert resp.status_code == 200

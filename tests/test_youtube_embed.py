@@ -8,8 +8,48 @@ navíc řeší, že age-restricted video by v embedu na webu stejně nehrálo.
 
 import json
 import subprocess
+from unittest.mock import Mock
+
+import pytest
+from bs4 import BeautifulSoup
 
 import youtube_embed as ye
+
+
+class TestOfficialNewsTrailer:
+    def test_extracts_actual_source_ids_once(self):
+        source = BeautifulSoup(
+            '<a href="https://youtu.be/dQw4w9WgXcQ?t=1">Trailer</a>'
+            '<a href="http://[">Neplatné URL</a>'
+            '<iframe src="//www.youtube-nocookie.com/embed/dQw4w9WgXcQ"></iframe>'
+            '<a href="https://youtube.com.example.com/watch?v=abc12345678">Fake</a>', 'html.parser')
+        assert ye.source_video_ids(source) == ['dQw4w9WgXcQ']
+
+    @pytest.mark.parametrize('author,title,accepted', [
+        ('@PlayStation', 'Hades II – Launch Trailer | PS5 Games', True),
+        ('@FanReuploads', 'Hades II – Official Launch Trailer', False),
+        ('@PlayStation', 'Hades – Official Launch Trailer', False),
+        ('@PlayStation', 'Hades II – Official Trailer Reaction', False),
+    ])
+    def test_verifies_known_owner_and_exact_game(self, monkeypatch, author, title, accepted):
+        url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        response = Mock()
+        response.json.return_value = {'title': title, 'author_url': 'https://www.youtube.com/' + author}
+        get = Mock(return_value=response)
+        monkeypatch.setattr(ye.requests, 'get', get)
+        topic = {'game_name': 'Hades II', 'status_tag': 'trailer', 'source_video_ids': ['dQw4w9WgXcQ']}
+        assert ye.find_official_news_trailer(topic) == (url if accepted else None)
+        assert get.call_args.kwargs['params']['url'] == url
+
+    def test_no_video_from_source_never_searches_youtube(self, monkeypatch):
+        monkeypatch.setattr(ye.requests, 'get', lambda *a, **kw: pytest.fail('no source video'))
+        assert ye.find_official_news_trailer({'game_name': 'Hades II', 'status_tag': 'trailer'}) is None
+
+    def test_many_possible_videos_skip_external_verification(self, monkeypatch):
+        monkeypatch.setattr(ye.requests, 'get', lambda *a, **kw: pytest.fail('too many candidates'))
+        topic = {'game_name': 'Hades II', 'status_tag': 'trailer',
+                 'source_video_ids': [f'example{i:04}' for i in range(20)]}
+        assert ye.find_official_news_trailer(topic) is None
 
 
 class FakeCompleted:

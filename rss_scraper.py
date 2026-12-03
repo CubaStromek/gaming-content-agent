@@ -9,7 +9,7 @@ import os
 import re
 from datetime import datetime
 from typing import Dict, List, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import json
 import csv
 
@@ -19,11 +19,14 @@ import feedparser
 import config
 import feed_manager
 import feed_health
+import net_safety
 from logger import setup_logger
 
 log = setup_logger(__name__)
 
 _HTML_TAG_RE = re.compile(r'<[^>]+>')
+_MAX_FEED_BYTES = 5 * 1024 * 1024  # 5 MB
+_MAX_RSS_CONTENT_CHARS = 4000
 
 
 def _get_domain(url: str) -> str:
@@ -32,16 +35,82 @@ def _get_domain(url: str) -> str:
 
 
 def _strip_html(text: str) -> str:
-    """Odstraní HTML tagy a entity ze summary.
+    """Odstraní HTML tagy a entity ze summary (včetně double-escaped HTML).
 
     Volá se PŘED ořezem na SUMMARY_MAX_LENGTH — jinak by limit vyplnily
     tagy místo obsahu a v každém Claude volání by se platilo za HTML balast.
     """
     if not text:
         return ''
+    # Nejdřív unescape (chytí double-escaped &lt;p&gt;), pak strip tagů, pak finální unescape
+    text = html.unescape(text)
     text = _HTML_TAG_RE.sub(' ', text)
     text = html.unescape(text)
     return ' '.join(text.split())
+
+
+def _extract_entry_content(entry) -> str:
+    """Vytáhne plnější text z RSS `content:encoded` (pokud ho feed posílá).
+
+    Slouží jako legitimní záloha pro weby, které blokují přímé HTTP stažení
+    článku (HTTP 403 u Pure Xbox / GameSpot), ale RSS feed doručí v pořádku.
+    """
+    blocks = entry.get('content')
+    if isinstance(blocks, list) and blocks:
+        parts = []
+        for b in blocks:
+            val = b.get('value') if isinstance(b, dict) else None
+            if val:
+                cleaned = _strip_html(val)
+                if cleaned:
+                    parts.append(cleaned)
+        if parts:
+            return '\n'.join(parts)[:_MAX_RSS_CONTENT_CHARS]
+    return ''
+
+
+async def _safe_fetch_bytes(session: aiohttp.ClientSession, url: str) -> bytes:
+    """Stáhne RSS feed s kontrolou veřejných IP na každém redirectu a 5 MB limitem."""
+    loop = asyncio.get_running_loop()
+    current_url = url
+    headers = {'User-Agent': 'Mozilla/5.0 (compatible; GamefoBot/1.0)'}
+
+    for _ in range(net_safety.DEFAULT_MAX_REDIRECTS + 1):
+        safe = await loop.run_in_executor(
+            None, lambda u=current_url: net_safety.is_safe_external_url(u, allow_http=True)
+        )
+        if not safe:
+            raise ValueError(f"Blocked unsafe feed URL: {current_url}")
+
+        async with session.get(
+            current_url,
+            timeout=aiohttp.ClientTimeout(total=config.FEED_TIMEOUT),
+            headers=headers,
+            allow_redirects=False,
+        ) as resp:
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.headers.get('Location')
+                if not loc:
+                    raise ValueError(f"HTTP {resp.status} without Location")
+                current_url = urljoin(current_url, loc)
+                continue
+
+            if resp.status != 200:
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history,
+                    status=resp.status,
+                    message=f"HTTP {resp.status}",
+                    headers=resp.headers,
+                )
+
+            buf = bytearray()
+            async for chunk in resp.content.iter_chunked(64 * 1024):
+                buf.extend(chunk)
+                if len(buf) > _MAX_FEED_BYTES:
+                    raise ValueError(f"Feed exceeds {_MAX_FEED_BYTES} bytes")
+            return bytes(buf)
+
+    raise ValueError("Too many redirects")
 
 
 async def _fetch_feed(
@@ -55,9 +124,15 @@ async def _fetch_feed(
 
     Vrací (articles, success). SQLite zápisy feed-health se tady NEdělají —
     coroutine by blokovala event loop; health se zapisuje dávkově až po
-    asyncio.gather (viz _record_feed_health).
+    asyncio.gather.
     """
-    domain = _get_domain(feed_info['url'])
+    feed_url = feed_info.get('url', '')
+    feed_name = feed_info.get('name', 'Neznámý')
+    if not feed_url:
+        log.error("  Feed '%s' nemá URL", feed_name)
+        return [], False
+
+    domain = _get_domain(feed_url)
     if domain not in domain_sems:
         domain_sems[domain] = asyncio.Semaphore(config.MAX_CONCURRENT_PER_DOMAIN)
 
@@ -67,67 +142,60 @@ async def _fetch_feed(
     async with global_sem:
         async with domain_sems[domain]:
             try:
-                log.info("  Stahuji %s...", feed_info['name'])
-
-                async with session.get(
-                    feed_info['url'],
-                    timeout=aiohttp.ClientTimeout(total=config.FEED_TIMEOUT),
-                    headers={'User-Agent': 'Mozilla/5.0 (compatible; GamefoBot/1.0)'},
-                ) as resp:
-                    if resp.status != 200:
-                        raise aiohttp.ClientResponseError(
-                            resp.request_info, resp.history,
-                            status=resp.status,
-                            message=f"HTTP {resp.status}",
-                            headers=resp.headers,
-                        )
-                    content = await resp.read()
+                log.info("  Stahuji %s...", feed_name)
+                content = await _safe_fetch_bytes(session, feed_url)
 
                 # feedparser.parse() je CPU-bound — spustíme v executoru
                 loop = asyncio.get_running_loop()
                 feed = await loop.run_in_executor(None, feedparser.parse, content)
 
                 if feed.bozo and not feed.entries:
-                    log.warning("  Chyba při parsování %s: %s", feed_info['name'], feed.bozo_exception)
+                    log.warning("  Chyba při parsování %s: %s", feed_name, feed.bozo_exception)
                     return articles, False
 
                 for entry in feed.entries[:config.MAX_ARTICLES_PER_SOURCE]:
-                    link = entry.get('link', '')
+                    link = (entry.get('link') or '').strip()
+                    if not link:
+                        continue
                     if link in skip_urls:
                         skipped += 1
                         continue
 
                     # Strip HTML PŘED ořezem — jinak limit vyplní tagy místo obsahu
-                    summary = _strip_html(entry.get('summary', ''))
+                    raw_summary = _strip_html(entry.get('summary', ''))
+                    summary = raw_summary
                     if len(summary) > config.SUMMARY_MAX_LENGTH:
                         summary = summary[:config.SUMMARY_MAX_LENGTH] + '...'
 
+                    content_text = _extract_entry_content(entry) or raw_summary[:_MAX_RSS_CONTENT_CHARS]
+
                     articles.append({
-                        'source': feed_info['name'],
-                        'language': feed_info['lang'],
-                        'title': entry.get('title', 'Bez názvu'),
+                        'source': feed_name,
+                        'language': feed_info.get('lang', 'en'),
+                        'title': _strip_html(entry.get('title', '')) or 'Bez názvu',
                         'link': link,
                         'summary': summary,
+                        'content_text': content_text,
                         'published': entry.get('published', ''),
                     })
 
                 if skipped > 0:
-                    log.info("  %s: %d nových (%d přeskočeno)", feed_info['name'], len(articles), skipped)
+                    log.info("  %s: %d nových (%d přeskočeno)", feed_name, len(articles), skipped)
                 else:
-                    log.info("  %s: %d článků", feed_info['name'], len(articles))
+                    log.info("  %s: %d článků", feed_name, len(articles))
 
                 return articles, True
 
             except asyncio.TimeoutError:
-                log.error("  Timeout při stahování %s (%ds)", feed_info['name'], config.FEED_TIMEOUT)
+                log.error("  Timeout při stahování %s (%ds)", feed_name, config.FEED_TIMEOUT)
                 return articles, False
             except Exception as e:
-                log.error("  Chyba při stahování %s: %s", feed_info['name'], e)
+                log.error("  Chyba při stahování %s: %s", feed_name, e)
                 return articles, False
 
 
 def _record_feed_health(feed_info: Dict, success: bool) -> None:
-    """Zapíše výsledek stažení do feed_health (sync SQLite, mimo event loop)."""
+    """Zapíše výsledek stažení jednoho feedu do feed_health."""
     if success:
         feed_health.record_success(feed_info['name'])
         return
@@ -152,7 +220,15 @@ async def _scrape_all_feeds_async(skip_urls: set = None) -> Tuple[List[Dict], Li
             _fetch_feed(session, feed_info, skip_urls, global_sem, domain_sems)
             for feed_info in feeds
         ]
-        results = await asyncio.gather(*tasks)
+        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    results: List[Tuple[List[Dict], bool]] = []
+    for feed_info, res in zip(feeds, raw_results):
+        if isinstance(res, Exception):
+            log.error("  Neočekávaná výjimka při stahování %s: %s", feed_info.get('name', '?'), res)
+            results.append(([], False))
+        else:
+            results.append(res)
 
     return feeds, results
 
@@ -195,12 +271,22 @@ def scrape_all_feeds(skip_urls: set = None) -> List[Dict]:
 
     feeds, results = asyncio.run(_scrape_all_feeds_async(skip_urls))
 
-    # Dávkový zápis feed-health až po dokončení všech coroutines —
-    # blokující SQLite zápisy nepatří dovnitř event loopu.
+    # Dávkový zápis feed-health v jedné SQLite transakci (místo N× commit).
     all_articles = []
+    health_batch = []
+    feed_by_name = {}
     for feed_info, (articles, success) in zip(feeds, results):
-        _record_feed_health(feed_info, success)
+        name = feed_info.get('name', 'Neznámý')
+        health_batch.append((name, success))
+        feed_by_name[name] = feed_info
         all_articles.extend(articles)
+
+    if health_batch:
+        exceeded_names = feed_health.record_batch(health_batch)
+        for name in exceeded_names:
+            log.warning("  %s: %d+ po sobě jdoucích selhání -> auto-deaktivace",
+                        name, feed_health.MAX_CONSECUTIVE_FAILURES)
+            feed_manager.auto_disable_feed(name, feed_url=feed_by_name[name].get('url'))
 
     log.info("Celkem staženo: %d nových článků", len(all_articles))
     return all_articles

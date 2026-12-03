@@ -1,17 +1,17 @@
 """Feed Management API: /api/feeds/*."""
 
-import ipaddress
 import re
-import socket
-from urllib.parse import urlparse
 
-import requests
 from flask import Blueprint, request
 
+from logger import setup_logger
 from web.auth import require_auth, require_safe_origin
-from web.helpers import json_response
+from web.helpers import json_response, get_json_dict
+import feed_health
 import feed_manager
+import net_safety
 
+log = setup_logger(__name__)
 
 _FEED_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
 _FEED_TIMEOUT = 10  # s
@@ -19,28 +19,43 @@ _FEED_MAX_REDIRECTS = 3
 
 
 def _is_safe_feed_url(url: str) -> bool:
-    """Stejné SSRF pravidlo jako u WP upload — http(s) only, žádné privátní IP."""
+    """SSRF pravidlo: jen http(s) a veřejné routovatelné IP (vč. blokování CGNAT 100.64.0.0/10)."""
+    return net_safety.is_safe_external_url(url, allow_http=True)
+
+
+def _fetch_and_parse_feed(url: str):
+    """Bezpečně stáhne RSS (SSRF + redirecty + 5 MB limit) a zvaliduje feedparserem.
+
+    Vrací (ok: bool, info_dict_or_error_str).
+    """
+    import feedparser as fp
+
+    if not url or not re.match(r'^https?://', url):
+        return False, 'Invalid URL'
+
+    data, _ctype, _final_url, err = net_safety.stream_download(
+        url,
+        max_bytes=_FEED_MAX_BYTES,
+        timeout=_FEED_TIMEOUT,
+        max_redirects=_FEED_MAX_REDIRECTS,
+        allow_http=True,
+        headers={'User-Agent': 'GAMEfo-FeedCheck/1.0 (+https://gamefo.cz)'},
+    )
+    if err:
+        return False, err
+
     try:
-        parsed = urlparse(url)
+        result = fp.parse(data)
+        if result.bozo and not result.entries:
+            return False, 'Not a valid RSS feed'
+        return True, {
+            'title': result.feed.get('title', ''),
+            'entries': len(result.entries),
+        }
     except Exception:
-        return False
-    if parsed.scheme not in ('http', 'https'):
-        return False
-    if not parsed.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, None)
-    except socket.gaierror:
-        return False
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
-            return False
-    return True
+        log.exception("feedparser selhal pro %s", url[:80])
+        return False, 'Failed to parse RSS feed'
+
 
 feeds_api_bp = Blueprint('feeds_api', __name__)
 
@@ -49,22 +64,38 @@ feeds_api_bp = Blueprint('feeds_api', __name__)
 @require_auth
 def api_get_feeds():
     feeds = feed_manager.load_feeds()
-    return json_response({'feeds': feeds})
+    try:
+        health_map = feed_health.get_all_health()
+    except Exception:
+        health_map = {}
+
+    enriched = []
+    for f in feeds:
+        item = dict(f)
+        h = health_map.get(f.get('name', ''))
+        if h:
+            item['health'] = {
+                'consecutive_failures': h.get('consecutive_failures', 0),
+                'last_success': h.get('last_success'),
+                'last_failure': h.get('last_failure'),
+                'last_error': h.get('last_error', ''),
+            }
+        enriched.append(item)
+    return json_response({'feeds': enriched})
 
 
 @feeds_api_bp.route('/api/feeds', methods=['POST'])
 @require_safe_origin
 @require_auth
 def api_add_feed():
-    try:
-        data = request.get_json(force=True)
-    except Exception:
-        return json_response({'error': 'Invalid JSON'}), 400
+    data, err = get_json_dict(request)
+    if err:
+        return json_response({'error': err}), 400
     name = data.get('name', '')
     url = data.get('url', '')
     lang = data.get('lang', 'en')
 
-    if not url or not re.match(r'^https?://', url):
+    if not isinstance(url, str) or not re.match(r'^https?://', url):
         return json_response({'error': 'Invalid URL'}), 400
     if not _is_safe_feed_url(url):
         return json_response({'error': 'URL must resolve to a public address'}), 400
@@ -80,19 +111,17 @@ def api_add_feed():
 @require_safe_origin
 @require_auth
 def api_update_feed(feed_id):
-    try:
-        data = request.get_json(force=True)
-    except Exception:
-        return json_response({'error': 'Invalid JSON'}), 400
+    data, err = get_json_dict(request)
+    if err:
+        return json_response({'error': err}), 400
     kwargs = {}
     for key in ('name', 'url', 'lang', 'enabled'):
         if key in data:
             kwargs[key] = data[key]
 
-    # Validuj URL i při PUT — bez toho lze obejít kontrolu změnou existujícího záznamu.
     if 'url' in kwargs:
         new_url = kwargs['url']
-        if not new_url or not re.match(r'^https?://', new_url):
+        if not isinstance(new_url, str) or not re.match(r'^https?://', new_url):
             return json_response({'error': 'Invalid URL'}), 400
         if not _is_safe_feed_url(new_url):
             return json_response({'error': 'URL must resolve to a public address'}), 400
@@ -119,56 +148,46 @@ def api_delete_feed(feed_id):
 @require_safe_origin
 @require_auth
 def api_validate_feed():
-    import feedparser as fp
-    try:
-        data = request.get_json(force=True)
-    except Exception:
-        return json_response({'error': 'Invalid JSON'}), 400
+    data, err = get_json_dict(request)
+    if err:
+        return json_response({'error': err}), 400
     url = data.get('url', '')
 
-    if not url or not re.match(r'^https?://', url):
-        return json_response({'valid': False, 'error': 'Invalid URL'})
+    ok, info = _fetch_and_parse_feed(url)
+    if not ok:
+        return json_response({'valid': False, 'error': info})
 
-    # Stáhneme sami s timeoutem + size limitem + manuálním follow redirectů,
-    # protože `allow_redirects=True` by obešel _is_safe_feed_url (veřejná URL
-    # by mohla přesměrovat na 127.0.0.1 nebo cloud metadata endpoint).
-    current_url = url
-    buf = bytearray()
-    try:
-        for _ in range(_FEED_MAX_REDIRECTS + 1):
-            if not _is_safe_feed_url(current_url):
-                return json_response({'valid': False, 'error': 'URL must resolve to a public address'})
-            with requests.get(current_url, timeout=_FEED_TIMEOUT, stream=True, allow_redirects=False) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    next_url = resp.headers.get('Location')
-                    if not next_url:
-                        return json_response({'valid': False, 'error': 'Redirect without Location'})
-                    # Relativní redirect → absolutizuj
-                    from urllib.parse import urljoin
-                    current_url = urljoin(current_url, next_url)
-                    continue
-                if resp.status_code != 200:
-                    return json_response({'valid': False, 'error': f'HTTP {resp.status_code}'})
-                for chunk in resp.iter_content(chunk_size=64 * 1024):
-                    if chunk:
-                        buf.extend(chunk)
-                    if len(buf) > _FEED_MAX_BYTES:
-                        return json_response({'valid': False, 'error': 'Feed exceeds 5 MB limit'})
-                break
-        else:
-            return json_response({'valid': False, 'error': 'Too many redirects'})
-    except requests.RequestException as e:
-        return json_response({'valid': False, 'error': str(e)})
+    return json_response({
+        'valid': True,
+        'title': info['title'],
+        'entries': info['entries'],
+    })
 
-    try:
-        result = fp.parse(bytes(buf))
-        if result.bozo and not result.entries:
-            return json_response({'valid': False, 'error': 'Not a valid RSS feed'})
 
-        return json_response({
-            'valid': True,
-            'title': result.feed.get('title', ''),
-            'entries': len(result.entries),
-        })
-    except Exception as e:
-        return json_response({'valid': False, 'error': str(e)})
+@feeds_api_bp.route('/api/feeds/<feed_id>/test-restore', methods=['POST'])
+@require_safe_origin
+@require_auth
+def api_test_restore_feed(feed_id):
+    """Otestuje feed živým stažením a při úspěchu jej znovu povolí + resetuje feed_health."""
+    feeds = feed_manager.load_feeds()
+    target = next((f for f in feeds if f.get('id') == feed_id), None)
+    if not target:
+        return json_response({'error': 'Feed not found'}), 404
+
+    ok, info = _fetch_and_parse_feed(target.get('url', ''))
+    if not ok:
+        return json_response({'restored': False, 'error': info})
+
+    if info.get('entries', 0) == 0:
+        return json_response({'restored': False, 'error': 'Feed responded with 0 entries'})
+
+    updated, err = feed_manager.update_feed(feed_id, enabled=True)
+    if err:
+        return json_response({'restored': False, 'error': err}), 500
+
+    return json_response({
+        'restored': True,
+        'entries': info['entries'],
+        'title': info['title'],
+        'feed': updated,
+    })

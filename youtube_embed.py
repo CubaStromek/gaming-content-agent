@@ -8,6 +8,10 @@ import re
 import subprocess
 import json
 import sys
+import unicodedata
+from urllib.parse import parse_qs, urlparse
+
+import requests
 
 from logger import setup_logger
 
@@ -83,7 +87,11 @@ def search_youtube(query: str, max_results: int = _SEARCH_CANDIDATES) -> list:
                 continue
             try:
                 data = json.loads(line)
-                vid = data.get('id', '')
+                vid = (data.get('id') or '').strip()
+                # YouTube video ID má 11 znaků; tolerujeme 2–20 znaků (test mocky),
+                # ale odmítáme kanálová ID (UC..., 24 znaků), playlisty (34) i neplatné znaky.
+                if not re.fullmatch(r'[A-Za-z0-9_-]{2,20}', vid):
+                    continue
                 videos.append({
                     'id': vid,
                     'title': data.get('title', ''),
@@ -122,6 +130,8 @@ def check_embeddable(video_id: str):
                 provider, síť…) — to blokuje jen náš scraper, ne návštěvníky,
                 video je pro embed pravděpodobně v pořádku
     """
+    if not video_id or not re.fullmatch(r'[A-Za-z0-9_-]{2,20}', str(video_id)):
+        return False
     try:
         result = subprocess.run(
             [
@@ -150,7 +160,14 @@ def check_embeddable(video_id: str):
             return False
         return True
 
-    if 'confirm your age' in result.stderr:
+    stderr_low = (result.stderr or '').lower()
+    if any(marker in stderr_low for marker in (
+        'confirm your age',
+        'video unavailable',
+        'private video',
+        'has been removed',
+        'this video is no longer available',
+    )):
         return False
     return None
 
@@ -212,8 +229,125 @@ def find_embeddable_video(query: str, game_name: str = None):
 
 
 def build_youtube_gutenberg_block(video_id: str) -> str:
-    """Vrátí WordPress Gutenberg embed blok pro YouTube video."""
+    """Vrátí WordPress Gutenberg embed blok pro bezpečné alfanumerické YouTube ID."""
+    if not re.fullmatch(r'[\w-]{3,20}', video_id or '', re.ASCII):
+        raise ValueError(f"Neplatné YouTube video_id: {video_id!r}")
     return _YOUTUBE_EMBED_TEMPLATE.format(video_id=video_id)
+
+
+# Přesné URL identit oficiálních kanálů platforem, hlavních herních vydavatelů
+# a velkých herních show z YouTube oEmbed (porovnáváno normalizovaně lowercase bez /).
+_PLATFORM_CHANNELS = {
+    # Platformy
+    'https://www.youtube.com/@playstation', 'https://www.youtube.com/channel/uc-2y8dqb0s6dtpxngakojka',
+    'https://www.youtube.com/@xbox', 'https://www.youtube.com/channel/ucjbp_7rudbuybd1legwej8g',
+    'https://www.youtube.com/@nintendoamerica', 'https://www.youtube.com/channel/ucgiy_o-8vw4rfx98klmkvrg',
+    'https://www.youtube.com/@valve', 'https://www.youtube.com/@steam',
+    # Hlavní vydavatelé a studia
+    'https://www.youtube.com/@rockstargames',
+    'https://www.youtube.com/@cdprojektred', 'https://www.youtube.com/@thewitcher', 'https://www.youtube.com/@cyberpunkgame',
+    'https://www.youtube.com/@ubisoft',
+    'https://www.youtube.com/@ea', 'https://www.youtube.com/@easports',
+    'https://www.youtube.com/@blizzard',
+    'https://www.youtube.com/@bethesda',
+    'https://www.youtube.com/@capcomusa', 'https://www.youtube.com/@capcom',
+    'https://www.youtube.com/@squareenix',
+    'https://www.youtube.com/@bandainamcoamerica', 'https://www.youtube.com/@bandainamcoentertainment',
+    'https://www.youtube.com/@fromsoftware',
+    'https://www.youtube.com/@sega',
+    'https://www.youtube.com/@konami',
+    'https://www.youtube.com/@epicgames',
+    'https://www.youtube.com/@devolverdigital',
+    # Velké herní show
+    'https://www.youtube.com/@thegameawards',
+    'https://www.youtube.com/@summergamefest',
+}
+
+
+def _norm_channel_url(url: str) -> str:
+    return (url or '').strip().rstrip('/').lower()
+
+
+def source_video_ids(content):
+    """ID ze skutečných odkazů a embedů v těle podkladového článku."""
+    ids = []
+    for tag in content.select('a[href], iframe[src]'):
+        try:
+            url = urlparse(tag.get('href') or tag.get('src') or '')
+        except ValueError:
+            continue
+        if url.scheme not in ('', 'http', 'https'):
+            continue
+        host = url.hostname
+        path = url.path.strip('/').split('/')
+        video_id = ''
+        if host == 'youtu.be' and len(path) == 1:
+            video_id = path[0]
+        elif host in ('www.youtube.com', 'youtube.com', 'www.youtube-nocookie.com'):
+            if path == ['watch']:
+                video_id = parse_qs(url.query).get('v', [''])[0]
+            elif len(path) == 2 and path[0] == 'embed':
+                video_id = path[1]
+        if re.fullmatch(r'[\w-]{11}', video_id, re.ASCII) and video_id not in ids:
+            ids.append(video_id)
+    return ids
+
+
+def _normalized_video_title(title: str) -> str:
+    text = unicodedata.normalize('NFKC', title).casefold()
+    return ' '.join(re.findall(r'[^\W_]+', text))
+
+
+def find_official_news_trailer(topic: dict):
+    """Pro zprávu o traileru přijme jen přesný název hry a známý kanál."""
+    game = (topic.get('game_name') or '').strip()
+    news_title = f"{topic.get('topic', '')} {topic.get('title', '')}"
+    ids = topic.get('source_video_ids')
+    if not ids or len(ids) > 4 or not game or game == 'N/A' or not (
+        topic.get('status_tag') == 'trailer' or re.search(r'\b(?:trailer|teaser)\w*', news_title, re.I)
+    ):
+        return None
+
+    name = _normalized_video_title(game)
+    if not name:
+        return None
+    # Celý název včetně čísla dílu/DLC a jen obvyklý popis traileru či teaseru.
+    # Vyloučí např. „Hades II“ pro „Hades“ i „Trailer Reaction“.
+    title_pattern = re.compile(
+        re.escape(name) + r' (?:(?:official|announcement|launch|release|date|'
+        r'gameplay|cinematic|story|reveal|teaser|final|overview|world|premiere) )*(?:trailer|teaser)'
+        r'(?: (?:ps[45]|games|xbox|series|x|s|one|nintendo|switch|2|pc))*'
+    )
+    verified = []
+    for video_id in dict.fromkeys(ids):
+        if not re.fullmatch(r'[\w-]{11}', video_id, re.ASCII):
+            continue
+        url = f'https://www.youtube.com/watch?v={video_id}'
+        try:
+            response = requests.get('https://www.youtube.com/oembed',
+                                    params={'url': url, 'format': 'json'}, timeout=5)
+            response.raise_for_status()
+            video = response.json()
+        except (requests.RequestException, ValueError):
+            continue
+        if (isinstance(video, dict) and _norm_channel_url(video.get('author_url')) in _PLATFORM_CHANNELS
+                and title_pattern.fullmatch(_normalized_video_title(video.get('title') or ''))):
+            verified.append(url)
+    return verified[0] if len(verified) == 1 else None
+
+
+def prepare_short_news(article: dict, topic: dict):
+    """V obou jazykových verzích je povolen jen jeden odkaz pod perexem."""
+    from short_news_format import format_short_news_html
+
+    url = find_official_news_trailer(topic)
+    for lang in ('cs', 'en'):
+        if article.get(lang):
+            html = format_short_news_html(article[lang], lang)
+            if url:
+                html = html.replace('</blockquote>', f'</blockquote>\n<p><a href="{url}">{url}</a></p>', 1)
+            article[lang] = html
+    return article
 
 
 def _find_video_paragraph_index(html: str, lang: str = 'cs') -> int:
@@ -241,26 +375,40 @@ def _find_video_paragraph_index(html: str, lang: str = 'cs') -> int:
     return -1
 
 
+def _align_after_gutenberg_close(html: str, pos: int) -> int:
+    """Pokud bezprostředně po `pos` následuje uzavírací Gutenberg komentář
+    (`<!-- /wp:paragraph -->`, `<!-- /wp:quote -->`), posune pozici až ZA něj,
+    aby se embed nevkládal dovnitř existujícího bloku (kritické pro backfill_youtube)."""
+    m = re.match(r'\s*<!--\s*/wp:[\w/-]+\s*-->', html[pos:])
+    return pos + m.end() if m else pos
+
+
+def _align_before_gutenberg_open(html: str, pos: int) -> int:
+    """Pokud těsně před `pos` (např. `<h2`) stojí otevírací Gutenberg komentář
+    (`<!-- wp:heading ... -->`), posune pozici PŘED něj."""
+    m = re.search(r'<!--\s*wp:heading\b[^>]*-->\s*$', html[:pos])
+    return m.start() if m else pos
+
+
 def _insert_embed_block(html: str, embed_block: str, lang: str = 'cs') -> str:
-    """Vloží embed blok na nejlepší pozici v HTML."""
+    """Vloží embed blok na nejlepší pozici v HTML (Gutenberg-aware)."""
     # 1. Najdi odstavec s video klíčovým slovem (mimo blockquote)
     insert_pos = _find_video_paragraph_index(html, lang)
 
     if insert_pos > 0:
-        return html[:insert_pos] + embed_block + html[insert_pos:]
-
-    # 2. Fallback: konec úvodu — před první <h2> sekci. Od always-embed
-    #    (články bez zmínky o videu) je tohle hlavní cesta; vložení AŽ ZA
-    #    </h2> by video dalo mezi nadpis a text sekce.
-    h2_match = re.search(r'<h2[\s>]', html)
-    if h2_match:
-        pos = h2_match.start()
+        pos = _align_after_gutenberg_close(html, insert_pos)
         return html[:pos] + embed_block + html[pos:]
 
-    # 3. Fallback: vlož za blockquote (po úvodu)
+    # 2. Fallback: konec úvodu — před první <h2> sekci (a před jeho <!-- wp:heading -->)
+    h2_match = re.search(r'<h2[\s>]', html)
+    if h2_match:
+        pos = _align_before_gutenberg_open(html, h2_match.start())
+        return html[:pos] + embed_block + html[pos:]
+
+    # 3. Fallback: vlož za blockquote (a za jeho <!-- /wp:quote -->)
     bq_match = re.search(r'</blockquote>', html)
     if bq_match:
-        pos = bq_match.end()
+        pos = _align_after_gutenberg_close(html, bq_match.end())
         return html[:pos] + embed_block + html[pos:]
 
     # 4. Poslední fallback: přidej na konec

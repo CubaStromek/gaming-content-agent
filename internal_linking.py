@@ -9,21 +9,30 @@ Před publishem:
 SEO přínos: lepší crawlovatelnost, distribuce autority, delší čas na webu.
 """
 
+import html as html_module
 import re
 from html import escape as html_escape
 from typing import Optional, List, Dict
 import requests
 import config
 from logger import setup_logger
-from wp_publisher import _auth_headers, _api_url
+from wp_publisher import _auth_headers, _api_url, _http_get
 
 log = setup_logger(__name__)
+
+
+def _matches_lang_url(url: str, lang: str) -> bool:
+    """Client-side pojistka pro Polylang Free (EN posty mají /en/ prefix v permalinku)."""
+    if not url or not lang:
+        return True
+    has_en = '/en/' in url
+    return has_en if lang == 'en' else not has_en
 
 
 def get_tag_details(tag_name: str, lang: str = 'cs') -> Optional[dict]:
     """
     Najde WP tag podle jména a vrátí {'id', 'slug', 'name'}.
-    Respektuje jazyk (Polylang) — tagy mají -en suffix pro EN.
+    Respektuje jazyk (Polylang) — v EN preferuje -en slug / serverový lang filtr.
     """
     if not tag_name or not tag_name.strip():
         return None
@@ -35,7 +44,7 @@ def get_tag_details(tag_name: str, lang: str = 'cs') -> Optional[dict]:
         if lang:
             params['lang'] = lang
 
-        resp = requests.get(
+        resp = _http_get(
             _api_url('tags'),
             headers=_auth_headers(),
             params=params,
@@ -45,10 +54,20 @@ def get_tag_details(tag_name: str, lang: str = 'cs') -> Optional[dict]:
             return None
 
         tags = resp.json()
-        # Přesná shoda podle jména (case-insensitive)
-        for t in tags:
-            if t.get('name', '').lower() == tag_name.lower():
-                return {'id': t['id'], 'slug': t['slug'], 'name': t['name']}
+        exact = [t for t in tags if t.get('name', '').lower() == tag_name.lower()]
+        if not exact:
+            return None
+        # Pojistka proti Polylang Free ignorujícímu ?lang= — u EN preferuj -en slug, u CS bez -en
+        if lang == 'en':
+            for t in exact:
+                if (t.get('slug') or '').endswith('-en') or '/en/' in (t.get('link') or ''):
+                    return {'id': t['id'], 'slug': t['slug'], 'name': t['name']}
+        elif lang == 'cs':
+            for t in exact:
+                if not (t.get('slug') or '').endswith('-en') and '/en/' not in (t.get('link') or ''):
+                    return {'id': t['id'], 'slug': t['slug'], 'name': t['name']}
+        t = exact[0]
+        return {'id': t['id'], 'slug': t['slug'], 'name': t['name']}
     except Exception as e:
         log.warning("get_tag_details selhalo pro '%s': %s", tag_name, e)
 
@@ -83,30 +102,40 @@ def _build_tag_url(slug: str, lang: str = 'cs') -> str:
 def _replace_first_outside_tags(html: str, needle: str, replacement: str):
     """
     Nahradí první výskyt `needle` v HTML textu, ale jen:
-    - mimo HTML tagy (ne uvnitř <...>)
+    - mimo HTML tagy a komentáře (<!-- ... -->)
     - mimo už existující <a>...</a> linky
     - mimo nadpisy <h1>..<h6>
+    - mimo <figure> (YouTube/media embedy), <code> a <pre>
 
     Vrací (new_html, replaced_bool).
     """
-    # Split na tokeny: buď tag <...> nebo text mezi tagy.
-    # Regex chytá: tag, nebo cokoli bez <
-    tokens = re.split(r'(<[^>]+>)', html)
+    tokens = re.split(r'(<!--[\s\S]*?-->|<[^>]+>)', html)
 
-    in_link = False
-    in_heading = False
+    in_link = 0
+    in_heading = 0
+    in_skip_block = 0
     pattern = re.compile(r'\b' + re.escape(needle) + r'\b', re.IGNORECASE)
 
     for i, tok in enumerate(tokens):
         if tok.startswith('<'):
             tl = tok.lower()
-            if tl.startswith('<a '): in_link = True
-            elif tl.startswith('</a>'): in_link = False
-            elif re.match(r'<h[1-6][\s>]', tl): in_heading = True
-            elif re.match(r'</h[1-6]>', tl): in_heading = False
+            if tl.startswith('<!--'):
+                continue
+            if re.match(r'<a[\s>]', tl):
+                in_link += 1
+            elif tl.startswith('</a>'):
+                in_link = max(0, in_link - 1)
+            elif re.match(r'<h[1-6][\s>]', tl):
+                in_heading += 1
+            elif re.match(r'</h[1-6]>', tl):
+                in_heading = max(0, in_heading - 1)
+            elif re.match(r'<(?:figure|code|pre)[\s>]', tl):
+                in_skip_block += 1
+            elif re.match(r'</(?:figure|code|pre)>', tl):
+                in_skip_block = max(0, in_skip_block - 1)
             continue
 
-        if in_link or in_heading:
+        if in_link or in_heading or in_skip_block:
             continue
 
         m = pattern.search(tok)
@@ -182,7 +211,7 @@ def find_related_posts(tag_ids: list, exclude_id: Optional[int] = None, lang: st
         if exclude_id:
             params['exclude'] = exclude_id
 
-        resp = requests.get(
+        resp = _http_get(
             _api_url('posts'),
             headers=_auth_headers(),
             params=params,
@@ -194,7 +223,10 @@ def find_related_posts(tag_ids: list, exclude_id: Optional[int] = None, lang: st
 
         posts = resp.json()
         result = []
-        for p in posts[:limit]:
+        for p in posts:
+            post_url = p.get('link', '')
+            if not _matches_lang_url(post_url, lang):
+                continue
             media_url = ''
             embedded = p.get('_embedded', {}).get('wp:featuredmedia', [])
             if embedded and isinstance(embedded, list) and len(embedded) > 0:
@@ -203,9 +235,11 @@ def find_related_posts(tag_ids: list, exclude_id: Optional[int] = None, lang: st
             result.append({
                 'id': p['id'],
                 'title': p.get('title', {}).get('rendered', ''),
-                'url': p.get('link', ''),
+                'url': post_url,
                 'featured_media_url': media_url,
             })
+            if len(result) >= limit:
+                break
         return result
     except Exception as e:
         log.warning("find_related_posts selhalo: %s", e)
@@ -222,18 +256,20 @@ def build_related_section(related_posts: list, lang: str = 'cs') -> str:
     heading = 'Články s podobným tématem' if lang == 'cs' else 'Articles on similar topics'
     items = []
     for p in related_posts:
-        title = p.get('title', '')
+        raw_title = p.get('title', '')
+        plain_title = html_module.unescape(raw_title)
+        safe_title = html_escape(plain_title, quote=False)
+        safe_url = html_escape(p.get('url', ''), quote=True)
         img = ''
         if p.get('featured_media_url'):
-            # Use article title as alt (each related article has unique title → unique alt).
-            # Escape — title may contain quotes/angle brackets that would break the attribute.
-            alt = html_escape(title, quote=True)
-            img = f'<img src="{p["featured_media_url"]}" alt="{alt}" loading="lazy" style="max-width:120px;height:auto;margin-right:12px;vertical-align:middle;"/>'
+            alt = html_escape(plain_title, quote=True)
+            safe_src = html_escape(p['featured_media_url'], quote=True)
+            img = f'<img src="{safe_src}" alt="{alt}" loading="lazy" style="max-width:120px;height:auto;margin-right:12px;vertical-align:middle;"/>'
         items.append(
             f'<li style="margin-bottom:12px;">'
-            f'<a href="{p["url"]}" style="text-decoration:none;display:flex;align-items:center;">'
+            f'<a href="{safe_url}" style="text-decoration:none;display:flex;align-items:center;">'
             f'{img}'
-            f'<span>{title}</span>'
+            f'<span>{safe_title}</span>'
             f'</a></li>'
         )
 

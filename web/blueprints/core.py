@@ -7,18 +7,20 @@ import time
 import subprocess
 import threading
 
-from flask import Blueprint, render_template
+from flask import Blueprint, render_template, request
 
+from logger import setup_logger
 from web.auth import require_auth, require_safe_origin
-from web.helpers import (
-    json_response, output_lock, output_lines,
-)
+from web.helpers import json_response, append_output_line
 import web.helpers as state
+
+log = setup_logger(__name__)
 
 core_bp = Blueprint('core', __name__)
 
 _start_time = time.time()
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+AGENT_TIMEOUT_SECONDS = 1800  # 30 min pojistka
 
 # Regex pro odstranění log prefixu: "2026-02-19 11:52:01,631 [INFO] " → ""
 _LOG_PREFIX_RE = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} \[(INFO|WARNING|ERROR|DEBUG)\]\s*')
@@ -36,6 +38,7 @@ def run_agent_process():
     provádí handler /start uvnitř locku — tady se stav jen průběžně plní
     a ve finally uvolňuje.
     """
+    process = None
     try:
         env = os.environ.copy()
         env['PYTHONUNBUFFERED'] = '1'
@@ -48,15 +51,22 @@ def run_agent_process():
             cwd=BASE_DIR,
             env=env,
         )
+        deadline = time.monotonic() + AGENT_TIMEOUT_SECONDS
 
         for raw_line in process.stdout:
+            if time.monotonic() > deadline:
+                process.kill()
+                with state.output_lock:
+                    append_output_line(f"CHYBA: Agent prekrocil timeout ({AGENT_TIMEOUT_SECONDS}s) a byl ukoncen.")
+                break
+
             line = raw_line.decode('utf-8', errors='replace').rstrip()
             if not line:
                 continue
 
             clean_line = _strip_log_prefix(line)
             with state.output_lock:
-                state.output_lines.append(clean_line)
+                append_output_line(clean_line)
 
                 if 'Analyzováno:' in line or 'Analyzovano:' in line:
                     try:
@@ -79,20 +89,28 @@ def run_agent_process():
                     except Exception:
                         pass
 
-        process.wait()
-        state.run_success = (process.returncode == 0)
+        process.wait(timeout=30)
+        ok = (process.returncode == 0)
 
         with state.output_lock:
-            if state.run_success:
-                state.output_lines.append("=" * 70)
-                state.output_lines.append("HOTOVO! Agent dokoncil praci.")
-                state.output_lines.append("=" * 70)
+            state.run_success = ok
+            if ok:
+                append_output_line("=" * 70)
+                append_output_line("HOTOVO! Agent dokoncil praci.")
+                append_output_line("=" * 70)
             else:
-                state.output_lines.append(f"Agent skoncil s chybou (kod {process.returncode})")
+                append_output_line(f"Agent skoncil s chybou (kod {process.returncode})")
 
-    except Exception as e:
+    except Exception:
+        log.exception("run_agent_process selhal")
+        if process and process.poll() is None:
+            try:
+                process.kill()
+            except Exception:
+                pass
         with state.output_lock:
-            state.output_lines.append(f"CHYBA: {str(e)}")
+            state.run_success = False
+            append_output_line("CHYBA: Beh agenta neocekavane selhal (viz server log).")
     finally:
         with state.output_lock:
             state.agent_running = False
@@ -108,7 +126,7 @@ def healthcheck():
     return json_response({
         'status': 'ok',
         'uptime': round(time.time() - _start_time, 1),
-        'version': '1.0',
+        'version': '1.2',
     })
 
 
@@ -116,20 +134,19 @@ def healthcheck():
 @require_safe_origin
 @require_auth
 def start():
-    # Check-then-act v JEDNÉ lock sekci: rezervujeme běh (agent_running=True)
-    # už tady, ne až ve spawnutém vlákně — jinak TOCTOU (dva souběžné /start
-    # by oba prošly checkem a spustily dva agenty).
+    # Check-then-act v JEDNÉ lock sekci (včetně run_success a output_base_index)
     with state.output_lock:
         if state.agent_running:
             return json_response({'status': 'already_running'})
         state.agent_running = True
         state.output_lines.clear()
+        state.output_base_index = 0
         state.articles_count = 0
         state.sources_count = 0
         state.sent_line_index = 0
-    state.run_success = False
+        state.run_success = False
 
-    state.agent_thread = threading.Thread(target=run_agent_process)
+    state.agent_thread = threading.Thread(target=run_agent_process, daemon=True)
     state.agent_thread.start()
 
     return json_response({'status': 'started'})
@@ -138,24 +155,25 @@ def start():
 @core_bp.route('/output')
 @require_auth
 def get_output():
-    """Vrátí log řádky od daného offsetu (per-klient cursor přes ?since=N).
-
-    Když klient `since` nepošle, fallback na globální cursor (zpětná kompatibilita).
-    """
-    from flask import request as _req
-    since_param = _req.args.get('since')
+    """Vrátí log řádky od daného offsetu (per-klient cursor přes ?since=N)."""
+    since_param = request.args.get('since')
     with state.output_lock:
-        total = len(state.output_lines)
+        base = state.output_base_index
+        buf_len = len(state.output_lines)
+        total = base + buf_len
+
         if since_param is not None:
             try:
-                since = max(0, min(int(since_param), total))
+                since = max(base, min(int(since_param), total))
             except ValueError:
-                since = 0
+                since = base
         else:
-            since = state.sent_line_index
+            since = max(base, min(state.sent_line_index, total))
             state.sent_line_index = total
 
-        new_lines = state.output_lines[since:total]
+        rel_start = since - base
+        lines_list = list(state.output_lines)
+        new_lines = lines_list[rel_start:]
 
         return json_response({
             'lines': new_lines,

@@ -62,10 +62,11 @@ def save_history(history: Dict, expiry_days: int = DEFAULT_EXPIRY_DAYS) -> bool:
 
         conn = get_db()
         try:
-            for url, date_added in history.get("articles", {}).items():
-                conn.execute(
+            items = list(history.get("articles", {}).items())
+            if items:
+                conn.executemany(
                     "INSERT OR IGNORE INTO processed_articles (url, date_added) VALUES (?, ?)",
-                    (url, date_added),
+                    items,
                 )
             conn.execute(
                 "DELETE FROM processed_articles WHERE date_added < ?",

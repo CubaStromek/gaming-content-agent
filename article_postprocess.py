@@ -17,7 +17,7 @@ log = setup_logger(__name__)
 
 
 def build_sources_html(source_urls: List[str], lang: str = 'cs') -> str:
-    """Sestaví HTML sekci zdrojů z reálných URL."""
+    """Sestaví HTML sekci zdrojů z reálných http(s) URL."""
     if not source_urls:
         return ''
 
@@ -25,13 +25,18 @@ def build_sources_html(source_urls: List[str], lang: str = 'cs') -> str:
     items = []
     for url in source_urls:
         try:
-            domain = urlparse(url).netloc.replace('www.', '')
+            parsed = urlparse(url)
         except Exception:
-            domain = url
+            continue
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            continue
+        domain = parsed.netloc.replace('www.', '')
         safe_url = html_module.escape(url, quote=True)
         safe_domain = html_module.escape(domain)
-        items.append(f'<li><a href="{safe_url}" target="_blank" rel="noopener">{safe_domain}</a></li>')
+        items.append(f'<li><a href="{safe_url}" target="_blank" rel="noopener noreferrer">{safe_domain}</a></li>')
 
+    if not items:
+        return ''
     return f'\n<h2>{heading}</h2>\n<ul>\n' + '\n'.join(items) + '\n</ul>'
 
 
@@ -50,7 +55,7 @@ _ALLOWED_TAGS = {
     'ul', 'ol', 'li', 'blockquote', 'hr', 'br', 'figure', 'figcaption',
     'code', 'pre', 'span', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'img',
 }
-_VOID_TAGS = {'hr', 'br', 'img'}
+_VOID_TAGS = {'hr', 'br', 'img', 'embed'}
 # Tagy, jejichž OBSAH se zahazuje celý (ne jen tag samotný)
 _DROP_CONTENT_TAGS = {'script', 'style', 'iframe', 'object', 'embed', 'form', 'svg'}
 _ALLOWED_ATTRS = {
@@ -64,7 +69,7 @@ class _ArticleSanitizer(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=False)
         self.out: List[str] = []
-        self._drop_depth = 0
+        self._drop_stack: List[str] = []
 
     def _clean_attrs(self, tag, attrs):
         allowed = _ALLOWED_ATTRS.get(tag, set()) | _ALLOWED_ATTRS['*']
@@ -84,9 +89,9 @@ class _ArticleSanitizer(HTMLParser):
         tag = tag.lower()
         if tag in _DROP_CONTENT_TAGS:
             if tag not in _VOID_TAGS:
-                self._drop_depth += 1
+                self._drop_stack.append(tag)
             return
-        if self._drop_depth or tag not in _ALLOWED_TAGS:
+        if self._drop_stack or tag not in _ALLOWED_TAGS:
             return  # nepovolený tag zahodit, obsah (text) projde přes handle_data
         attr_str = ''.join(
             f' {n}="{html_module.escape(v or "", quote=True)}"'
@@ -96,8 +101,9 @@ class _ArticleSanitizer(HTMLParser):
 
     def handle_startendtag(self, tag, attrs):
         tag = tag.lower()
-        if tag in _VOID_TAGS and not self._drop_depth:
-            self.handle_starttag(tag, attrs)
+        if tag in _VOID_TAGS:
+            if not self._drop_stack and tag in _ALLOWED_TAGS:
+                self.handle_starttag(tag, attrs)
             return
         self.handle_starttag(tag, attrs)
         self.handle_endtag(tag)
@@ -105,23 +111,26 @@ class _ArticleSanitizer(HTMLParser):
     def handle_endtag(self, tag):
         tag = tag.lower()
         if tag in _DROP_CONTENT_TAGS:
-            if self._drop_depth:
-                self._drop_depth -= 1
+            if tag in self._drop_stack:
+                # Zavři jen odpovídající tag (a vše otevřené uvnitř něj) —
+                # cizí uzavírací tag jako </form> uvnitř <iframe> nesmí zavřít <iframe>.
+                idx = len(self._drop_stack) - 1 - self._drop_stack[::-1].index(tag)
+                del self._drop_stack[idx:]
             return
-        if self._drop_depth or tag not in _ALLOWED_TAGS or tag in _VOID_TAGS:
+        if self._drop_stack or tag not in _ALLOWED_TAGS or tag in _VOID_TAGS:
             return
         self.out.append(f'</{tag}>')
 
     def handle_data(self, data):
-        if not self._drop_depth:
+        if not self._drop_stack:
             self.out.append(html_module.escape(data, quote=False))
 
     def handle_entityref(self, name):
-        if not self._drop_depth:
+        if not self._drop_stack:
             self.out.append(f'&{name};')
 
     def handle_charref(self, name):
-        if not self._drop_depth:
+        if not self._drop_stack:
             self.out.append(f'&#{name};')
 
     def handle_comment(self, data):
@@ -166,7 +175,9 @@ def strip_markdown_artifacts(html: str) -> str:
 
 
 def make_first_paragraph_quote(html: str) -> str:
-    """Zabalí první <p>...</p> do <blockquote> jako vizuálně odlišený úvod."""
+    """Zabalí první <p>...</p> do <blockquote> jako vizuálně odlišený úvod (idempotentní)."""
+    if re.search(r'<blockquote\b', html, re.IGNORECASE):
+        return html
     return re.sub(
         r'(<p[^>]*>.*?</p>)',
         r'<blockquote class="wp-block-quote">\1</blockquote>',
@@ -177,15 +188,117 @@ def make_first_paragraph_quote(html: str) -> str:
 
 
 def insert_separators_before_h2(html: str) -> str:
-    """Vloží WP blokový oddělovač (<hr>) před každý <h2> kromě prvního."""
+    """Vloží WP blokový oddělovač (<hr>) před každý <h2> kromě prvního (idempotentní)."""
     separator = '\n<hr class="wp-block-separator has-alpha-channel-opacity"/>\n'
     parts = re.split(r'(?=<h2)', html)
     if len(parts) <= 1:
         return html
     result = parts[0] + parts[1]
     for part in parts[2:]:
-        result += separator + part
+        if re.search(r'<hr\b[^>]*/?>\s*$', result, re.IGNORECASE):
+            result += part
+        else:
+            result += separator + part
     return result
+
+
+# --- Deterministická QA brána (nulové API náklady) ----------------------------
+
+_CYRILLIC_HOMOGLYPHS = str.maketrans({
+    'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
+    'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I',
+    'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'у': 'y',
+    'х': 'x', 'і': 'i', 'ј': 'j',
+})
+_MIXED_CYRILLIC_WORD_RE = re.compile(
+    r'\b(?=[A-Za-zÀ-ž]*[\u0400-\u04FF])(?=[\u0400-\u04FF]*[A-Za-zÀ-ž])[A-Za-zÀ-ž\u0400-\u04FF]+\b'
+)
+_LEAKED_META_RE = re.compile(
+    r'(?:<p>\s*)?(?:\*{0,2}(?:KEYWORD|TITULEK|META(?:_DESCRIPTION)?|RUBRIKA|ENTITA|STORY_CARDS)(?:[\s_]+(?:CZ|CS|EN))?\*{0,2}\s*:[^\n<]*|===\s*(?:ČESKY|ENGLISH)\s*===)(?:\s*</p>)?',
+    re.IGNORECASE,
+)
+
+
+def fix_cyrillic_homoglyphs(text: str) -> tuple:
+    """Opraví zbloudilou cyrilici uvnitř slov psaných latinkou. Vrací (cleaned, count)."""
+    if not text:
+        return text, 0
+    count = 0
+
+    def _repl(match):
+        nonlocal count
+        count += 1
+        return match.group(0).translate(_CYRILLIC_HOMOGLYPHS)
+
+    return _MIXED_CYRILLIC_WORD_RE.sub(_repl, text), count
+
+
+def clamp_meta_description(meta: Optional[str], max_len: int = 160) -> Optional[str]:
+    """Ořízne příliš dlouhý meta popis na hranici věty nebo slova (max 160 znaků)."""
+    if not meta:
+        return meta
+    meta = ' '.join(meta.split()).strip()
+    if len(meta) <= max_len:
+        return meta
+    truncated = meta[:max_len - 1]
+    # Preferuj konec věty v poslední třetině
+    last_dot = max(truncated.rfind('. '), truncated.rfind('! '), truncated.rfind('? '))
+    if last_dot >= int(max_len * 0.6):
+        return truncated[:last_dot + 1].strip()
+    last_space = truncated.rfind(' ')
+    if last_space >= int(max_len * 0.5):
+        truncated = truncated[:last_space]
+    return truncated.rstrip(' ,;:-–—') + '…'
+
+
+def run_article_qa(article: Dict) -> List[str]:
+    """Deterministická QA kontrola a čištění vygenerovaného článku (in-place).
+
+    Opraví drobné strojové artefakty (cyrilice uvnitř českých slov, uniklé
+    metadata řádky v HTML, přerostlý meta popis) a vrátí seznam varování.
+    """
+    warnings: List[str] = []
+
+    for field in ('cs', 'en', 'corrected_title', 'en_title', 'meta_description_cs', 'meta_description_en'):
+        val = article.get(field)
+        if not isinstance(val, str) or not val:
+            continue
+        cleaned, fixed = fix_cyrillic_homoglyphs(val)
+        if fixed:
+            article[field] = cleaned
+            warnings.append(f"Opravena zbloudilá cyrilice v '{field}' ({fixed}×)")
+
+    for lang_key in ('cs', 'en'):
+        body = article.get(lang_key)
+        if isinstance(body, str) and _LEAKED_META_RE.search(body):
+            article[lang_key] = _LEAKED_META_RE.sub('', body).strip()
+            warnings.append(f"Odstraněn uniklý metadata řádek z '{lang_key}' HTML")
+
+    for meta_key in ('meta_description_cs', 'meta_description_en'):
+        meta = article.get(meta_key)
+        if isinstance(meta, str) and len(meta) > 160:
+            article[meta_key] = clamp_meta_description(meta, 160)
+            warnings.append(f"Meta popis '{meta_key}' zkrácen na <=160 znaků")
+
+    for cards_key in ('story_cards_cs', 'story_cards_en'):
+        cards = article.get(cards_key)
+        if not isinstance(cards, list):
+            continue
+        valid_cards = []
+        for card in cards:
+            if not isinstance(card, dict):
+                continue
+            h = str(card.get('heading') or '').strip()
+            b = str(card.get('body') or '').strip()
+            if h and b:
+                h, _ = fix_cyrillic_homoglyphs(h)
+                b, _ = fix_cyrillic_homoglyphs(b)
+                valid_cards.append({'heading': h[:60], 'body': b[:220]})
+        article[cards_key] = valid_cards
+
+    for w in warnings:
+        log.warning("QA: %s", w)
+    return warnings
 
 
 ENTITY_TYPES = ('hra', 'znacka')

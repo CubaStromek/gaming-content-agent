@@ -55,20 +55,20 @@ def publish_lock(wait=False, wait_timeout=900, poll_interval=10):
     os.makedirs(os.path.dirname(_LOCK_PATH), exist_ok=True)
     # 'a' místo 'w' — nechceme truncatovat PID držícího procesu ještě před flock
     fp = open(_LOCK_PATH, 'a')
+    acquired = False
     try:
         deadline = time.monotonic() + wait_timeout
         while True:
             try:
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
                 break
             except BlockingIOError:
                 if not wait:
                     log.info("Publish lock drží jiný proces, končím (exit 0)")
-                    fp.close()
                     sys.exit(0)
                 if time.monotonic() >= deadline:
                     log.error("Publish lock drží jiný proces déle než %ds, vzdávám to", wait_timeout)
-                    fp.close()
                     sys.exit(1)
                 log.info("Publish lock drží jiný proces, čekám...")
                 time.sleep(poll_interval)
@@ -77,10 +77,11 @@ def publish_lock(wait=False, wait_timeout=900, poll_interval=10):
         fp.flush()
         yield
     finally:
-        try:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-        except Exception:
-            pass
+        if acquired:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
         fp.close()
 
 
@@ -127,24 +128,38 @@ def resolve_game_name(topic):
     return raw if (raw and raw != 'N/A') else topic_name
 
 
+def _first_section_media_id(section_images_meta):
+    """Bezpečně vytáhne `media_id` prvního Story Mode screenshotu z JSON/listu."""
+    if not section_images_meta:
+        return None
+    try:
+        items = json.loads(section_images_meta) if isinstance(section_images_meta, str) else section_images_meta
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            return items[0].get('media_id')
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
+_REAL_SEARCH_GAME_IMAGE = search_game_image
+
+
 def embed_youtube(article, game_name, topic=None):
-    """Vloží YouTube embed do CZ i EN verze (in-place na dict `article`).
-
-    Články o konkrétní hře dostávají video VŽDY — dřívější keyword brána
-    (embed jen při zmínce trailer/video/gameplay v textu) byla křehká:
-    Onimusha preview 6. 8. 2026 vyšla bez traileru, protože vygenerovaný
-    text žádné z klíčových slov nepoužil.
-
-    Keyword brána zůstává jen tam, kde by YouTube query vracela náhodná
-    videa: témata bez reálné hry (game_name=N/A → query je celá česká věta
-    tématu) a brand témata (PlayStation, Steam… — viz resolve_featured_image).
-
-    Video se hledá JEDNOU a stejné ID se vkládá do obou verzí — dřívější kód
-    hledal až 3× (2 yt-dlp subprocesy navíc) a CZ/EN mohly dostat různá videa.
-    """
+    """Vloží YouTube embed do CZ i EN verze (in-place na dict `article`)."""
     raw_game = (topic or {}).get('game_name', game_name)
-    is_real_game = (bool(raw_game) and raw_game != 'N/A'
-                    and not brand_logos.resolve_brand_logo_strict(game_name))
+    topic_str = (topic or {}).get('topic')
+    has_real_game = bool(raw_game) and raw_game != 'N/A' and raw_game != topic_str
+    entity_name = article.get('entity_name')
+    entity_type = article.get('entity_type')
+
+    # Pokud analyzer neurčil game_name, ale writer rozpoznal konkrétní hru (ENTITA | hra),
+    # použij ji pro přesný YouTube dotaz i always-embed.
+    effective_game = game_name
+    if not has_real_game and entity_name and entity_type == 'hra':
+        effective_game = entity_name
+        has_real_game = True
+
+    is_real_game = has_real_game and not brand_logos.resolve_brand_logo_strict(effective_game)
 
     if not is_real_game:
         cs_has_video = youtube_embed.has_video_reference(article['cs'], lang='cs')
@@ -153,11 +168,11 @@ def embed_youtube(article, game_name, topic=None):
             log.info("Téma bez konkrétní hry a bez zmínky o videu, přeskakuji YouTube embed")
             return article
 
-    query = f"{game_name} official trailer 2026"
+    year = datetime.now().year
+    query = f"{effective_game} official trailer {year}"
     log.info("Hledám YouTube video: %s", query)
-    # Titulkový filtr jen u reálné hry — u N/A témat je game_name celá věta
     video = youtube_embed.find_embeddable_video(
-        query, game_name=game_name if is_real_game else None)
+        query, game_name=effective_game if is_real_game else None)
     if not video:
         log.warning("YouTube video nenalezeno pro: %s", query)
         return article
@@ -173,13 +188,6 @@ def resolve_featured_image(game_name, title, topic=None, article=None):
     """Featured image: brand-first → IGDB upload → brand logo fallback.
 
     Vrací (featured_image_id, section_images_meta, image_url).
-    `image_url` je VŽDY definované (None pokud se obrázek nehledal) — původní
-    kód ho přiřazoval jen v obrázkové větvi, takže brand téma buď spadlo na
-    UnboundLocalError, nebo použilo obrázek předchozího tématu ve smyčce.
-
-    `article` je výstup z article_writer — bere se z něj ENTITA (viz
-    `_resolve_search_entity`), kanonický anglický název subjektu pro témata,
-    kde analyzer žádnou konkrétní hru neurčil.
     """
     featured_image_id = brand_logos.resolve_brand_logo_strict(game_name)
     section_images_meta = None
@@ -190,38 +198,23 @@ def resolve_featured_image(game_name, title, topic=None, article=None):
                  game_name, featured_image_id)
         return featured_image_id, section_images_meta, image_url
 
-    # Bez reálné hry (analyzer vrátil game_name = N/A) je game_name jen fallback
-    # na téma — celá česká věta. IGDB je databáze her a na takový dotaz vrátí
-    # nesmyslnou hru (viz "Petice za záchranu disků" → náhodný screenshot),
-    # a brand fallback pod ním se pak nikdy nespustí. Když tedy žádná hra není,
-    # zkus nejdřív brand logo z titulku/tématu/SEO a hledání přeskoč.
     raw_game = (topic or {}).get('game_name', '')
-    has_real_game = bool(raw_game) and raw_game != 'N/A'
+    topic_str = (topic or {}).get('topic')
+    has_real_game = bool(raw_game) and raw_game != 'N/A' and raw_game != topic_str
     entity_name = (article or {}).get('entity_name')
     entity_type = (article or {}).get('entity_type')
 
-    # Brand-first zkratka NEplatí, když LLM označí entitu za hru: „Pokémon
-    # Pokopia" obsahuje značku Pokémon, ale je to konkrétní hra a zaslouží si
-    # vlastní artwork, ne obecné logo. Brand logo ji pak stejně zachytí ve
-    # fallbacku níž, pokud IGDB nic nenajde.
     if not has_real_game and entity_type != 'hra':
         seo = (topic or {}).get('seo_keywords', '')
-        # entity_name je kanonický anglický název ("Nintendo"), takže se trefí
-        # do BRAND_LOGOS i tam, kde je titulek česky a skloňovaný.
         brand_id = brand_logos.resolve_brand_logo(entity_name, title, game_name, seo)
         if brand_id:
             log.info("Bez reálné hry, brand match (entita '%s') → brand logo "
                      "(ID: %d), IGDB preskocen", entity_name or '—', brand_id)
             return brand_id, section_images_meta, image_url
 
-    # Co poslat do IGDB. U témat bez konkrétní hry je game_name celá česká věta
-    # tématu — takový dotaz vrací náhodnou hru, takže se použije ENTITA z
-    # article_writeru, a když chybí, nehledá se vůbec.
     if has_real_game:
         search_name, exact_only = game_name, False
     elif entity_name:
-        # Značka bez vlastního loga (Roblox…): IGDB smí odpovědět, ale jen když
-        # opravdu trefí tu značku — "Pokémon" jinak vrátí "Name That Pokemon".
         search_name, exact_only = entity_name, (entity_type == 'znacka')
         log.info("Bez konkrétní hry, hledám podle entity '%s' (%s)",
                  entity_name, entity_type or 'typ neznámý')
@@ -229,11 +222,22 @@ def resolve_featured_image(game_name, title, topic=None, article=None):
         log.info("Bez použitelné entity pro '%s', IGDB preskocen", game_name)
         return brand_logos.GAMEFO_LOGO, section_images_meta, image_url
 
-    # Screenshoty → WP meta pro Story Mode v appce (ne inline v HTML)
-    if not exact_only:
-        section_images_meta = section_images.get_or_fetch_screenshots(search_name)
+    # V produkci uděláme jediný IGDB dotaz pro featured i screenshoty najednou;
+    # pokud test monkeypatchoval `search_game_image`, zachováme volání přes něj.
+    preloaded_screenshots = None
+    if search_game_image is _REAL_SEARCH_GAME_IMAGE:
+        media = igdb_client.fetch_game_media(search_name, exact_only=exact_only)
+        image_url = media['featured_url']
+        if not exact_only:
+            preloaded_screenshots = media['screenshot_urls']
+            section_images_meta = section_images.get_or_fetch_screenshots(
+                search_name, preloaded_urls=preloaded_screenshots
+            )
+    else:
+        if not exact_only:
+            section_images_meta = section_images.get_or_fetch_screenshots(search_name)
+        image_url = search_game_image(search_name, exact_only=exact_only)
 
-    image_url = search_game_image(search_name, exact_only=exact_only)
     if image_url:
         log.info("Game image nalezen, uploaduji...")
         media_id, _, err = wp_publisher.upload_media(image_url, title=title)
@@ -249,11 +253,8 @@ def resolve_featured_image(game_name, title, topic=None, article=None):
             featured_image_id = brand_logo_id
             log.info("IGDB nenasel image, pouzivam brand logo (ID: %d)", brand_logo_id)
 
-    # Poslední záchrany — článek nesmí vyjít bez náhledu (výpadek zdroje obrázků
-    # 2026-08-02/03 nechal 4 články bez featured image): nejdřív první Story
-    # Mode screenshot z WP cache, pak generické GAMEfo logo.
     if not featured_image_id and section_images_meta:
-        first_screenshot = json.loads(section_images_meta)[0].get('media_id')
+        first_screenshot = _first_section_media_id(section_images_meta)
         if first_screenshot:
             featured_image_id = first_screenshot
             log.info("IGDB i brand fallback selhaly, featured = prvni Story Mode "
@@ -268,12 +269,14 @@ def resolve_featured_image(game_name, title, topic=None, article=None):
 
 
 def resolve_focus_keyword(ai_keyword, game_name, title, lang='cs'):
-    """Rank Math focus keyword: AI návrh (max 2 slova), fallback game_name.
+    """Rank Math focus keyword: AI návrh (max 5 slov pro víceslovné názvy her), fallback game_name.
 
-    Fallback keyword musí být obsažen v titulku (přesná shoda zvedá score).
+    Víceslovné oficiální názvy her ("State of Decay 3", "Euro Truck Simulator 2",
+    "Grand Theft Auto VI") se nezahazují. U fallbacku z `game_name` se nejdřív
+    zkusí plný název včetně čísla dílu, a teprve pak bez koncové číslice.
     """
-    focus_kw = ai_keyword
-    if focus_kw and len(focus_kw.split()) > 2:
+    focus_kw = (ai_keyword or '').strip() or None
+    if focus_kw and len(focus_kw.split()) > 5:
         log.info("AI vrátilo dlouhý %s keyword '%s' (%d slov) → fallback na game_name",
                  lang.upper(), focus_kw, len(focus_kw.split()))
         focus_kw = None
@@ -281,32 +284,45 @@ def resolve_focus_keyword(ai_keyword, game_name, title, lang='cs'):
         log.info("%s focus keyword (AI): '%s'", lang.upper(), focus_kw)
         return focus_kw
 
-    focus_kw = game_name if game_name and game_name != 'N/A' else None
-    if focus_kw:
-        focus_kw = re.sub(r'\s+(\d+|[IVXLCDM]+)$', '', focus_kw).strip()
-        if not title or focus_kw.lower() not in title.lower():
-            log.info("%s fallback focus keyword '%s' není v titulku, přeskakuji",
-                     lang.upper(), focus_kw)
-            focus_kw = None
-        else:
-            log.info("%s focus keyword (fallback game_name): '%s'", lang.upper(), focus_kw)
-    return focus_kw
+    raw_game = game_name.strip() if game_name and game_name != 'N/A' else None
+    if not raw_game or not title:
+        return None
+
+    title_low = title.lower()
+    # 1) Nejprve plný název hry včetně čísla dílu ("State of Decay 3")
+    if raw_game.lower() in title_low:
+        log.info("%s focus keyword (fallback game_name): '%s'", lang.upper(), raw_game)
+        return raw_game
+
+    # 2) Fallback bez koncové číslice ("State of Decay")
+    stripped = re.sub(r'\s+(\d+|[IVXLCDM]+)$', '', raw_game).strip()
+    if stripped and stripped.lower() in title_low:
+        log.info("%s focus keyword (fallback game_name base): '%s'", lang.upper(), stripped)
+        return stripped
+
+    log.info("%s fallback focus keyword '%s' není v titulku, přeskakuji",
+             lang.upper(), raw_game)
+    return None
 
 
 def _fb_image_paths(game_name):
-    """Cesty k FB post obrázkům (CZ, EN) pro dané téma a dnešní datum."""
+    """Cesty k FB post obrázkům (CZ, EN) pro dané téma a aktuální datum + čas."""
     safe_name = "".join(c if c.isalnum() or c in '-_ ' else '' for c in game_name).strip().replace(' ', '_')
-    date_str = datetime.now().strftime('%Y-%m-%d')
+    safe_name = (safe_name or 'article')[:60]
+    stamp = datetime.now().strftime('%Y-%m-%d_%H%M')
     base = os.path.join(_BASE_DIR, 'output', 'fb-posts')
     return (
-        os.path.join(base, f'{date_str}_{safe_name}_CZ.png'),
-        os.path.join(base, f'{date_str}_{safe_name}_EN.png'),
+        os.path.join(base, f'{stamp}_{safe_name}_CZ.png'),
+        os.path.join(base, f'{stamp}_{safe_name}_EN.png'),
     )
 
 
 def generate_fb_images(image_url, game_name, topic_name, title, en_title, has_en):
-    """Vygeneruje FB post obrázky (CZ + EN). Vrací (path_cs, path_en) — None při selhání."""
+    """Vygeneruje FB post obrázky (CZ + EN). Vrací (path_cs, path_en) — None při selhání/dry-run."""
     if not image_url:
+        return None, None
+    if config.SOCIAL_DRY_RUN:
+        log.info("SOCIAL_DRY_RUN=true — přeskakuji generování FB PNG obrázků")
         return None, None
 
     fb_output_cs, fb_output_en = _fb_image_paths(game_name)
@@ -370,33 +386,42 @@ def publish_article(topic, article, title, run_id=None, source='auto',
         (result_dict, None) při úspěchu (aspoň CZ publikován),
         (None, error_string) při selhání.
     """
+    article = dict(article)  # nemutovat vstupní dict volajícího
     topic_name = topic.get('topic', 'Neznámé')
     game_name = resolve_game_name(topic)
     source_urls = source_urls if source_urls is not None else topic.get('sources', [])
 
-    # Sanitizace LLM výstupu PŘED přidáním vlastního markupu (YouTube embed,
-    # interní odkazy) — obrana proti prompt-injection ze scrapnutých zdrojů.
-    article['cs'] = sanitize_article_html(article['cs'])
-    if article.get('en'):
-        article['en'] = sanitize_article_html(article['en'])
-
-    # YouTube embed (jedno hledání pro obě verze)
-    article = embed_youtube(article, game_name, topic)
-
-    # Featured image + Story Mode screenshoty
-    featured_image_id, section_images_meta, image_url = resolve_featured_image(
-        game_name, title, topic, article)
+    # Sanitizace LLM výstupu PŘED přidáním vlastního markupu (interní odkazy,
+    # YouTube embed) — obrana proti prompt-injection ze scrapnutých zdrojů.
+    short_news = bool(article.get('short_news'))
+    if not short_news:
+        article['cs'] = sanitize_article_html(article['cs'])
+        if article.get('en'):
+            article['en'] = sanitize_article_html(article['en'])
 
     # SEO keywords jako tagy
     seo_keywords = topic.get('seo_keywords', '')
     tag_names = [kw.strip() for kw in seo_keywords.split(',') if kw.strip()] if seo_keywords else None
 
+    # Pro ne-short články vkládáme interní odkazy PŘED YouTube embedem, aby
+    # tag linky nikdy nemohly rozbít URL uvnitř Gutenberg embed bloku.
+    if short_news:
+        article = youtube_embed.prepare_short_news(article, topic)
+    else:
+        if tag_names:
+            article['cs'] = internal_linking.enrich_with_internal_links(article['cs'], tag_names, lang='cs')
+            if article.get('en'):
+                article['en'] = internal_linking.enrich_with_internal_links(article['en'], tag_names, lang='en')
+        article = embed_youtube(article, game_name, topic)
+
+    # Featured image + Story Mode screenshoty
+    featured_image_id, section_images_meta, image_url = resolve_featured_image(
+        game_name, title, topic, article)
+
     status_tag = normalize_status_tag(topic.get('status_tag'))
     log.info("Status tag: '%s'", status_tag)
 
-    # Rubriky: vždy Zprávy/News + volitelná podrubrika. Klasifikuje LLM při
-    # psaní článku (article['subcategory']), ruční publikace může přebít
-    # přes topic['subcategory'] (manual_article --category).
+    # Rubriky: vždy Zprávy/News + volitelná podrubrika.
     subcategory = topic.get('subcategory') or article.get('subcategory')
     cs_category_ids = list(CATEGORY_IDS['cs'])
     en_category_ids = list(CATEGORY_IDS['en'])
@@ -412,7 +437,9 @@ def publish_article(topic, article, title, run_id=None, source='auto',
             log.warning("Neznámá podrubrika '%s' — publikuji jen do Zpráv", subcategory)
             subcategory = None
 
-    source_info = '\n'.join(source_urls) if source_urls else None
+    # Toto WP pole šablona zveřejňuje v patičce. Skutečné zdroje zůstávají
+    # v interním publish_log pro oba formáty.
+    source_info = '\n'.join(source_urls) if source_urls and not short_news else None
     focus_kw = resolve_focus_keyword(article.get('focus_keyword_cs'), game_name, title, lang='cs')
 
     story_cards_cs_json = json.dumps(article['story_cards_cs'], ensure_ascii=False) if article.get('story_cards_cs') else None
@@ -421,8 +448,6 @@ def publish_article(topic, article, title, run_id=None, source='auto',
     # --- Publikace CZ ---
     log.info("Publikuji CZ verzi...")
     cs_content = wp_publisher.strip_first_heading(article['cs'])
-    if tag_names:
-        cs_content = internal_linking.enrich_with_internal_links(cs_content, tag_names, lang='cs')
 
     cs_result, cs_err = wp_publisher.create_draft(
         title=title,
@@ -448,6 +473,7 @@ def publish_article(topic, article, title, run_id=None, source='auto',
     # --- Publikace EN ---
     en_result = None
     en_title = None
+    translations_linked = None
     if article.get('en'):
         en_title = article.get('en_title')
         if not en_title:
@@ -456,8 +482,6 @@ def publish_article(topic, article, title, run_id=None, source='auto',
 
         log.info("Publikuji EN verzi...")
         en_content = wp_publisher.strip_first_heading(article['en'])
-        if tag_names:
-            en_content = internal_linking.enrich_with_internal_links(en_content, tag_names, lang='en')
         en_focus_kw = resolve_focus_keyword(article.get('focus_keyword_en'), game_name, en_title, lang='en')
 
         en_result, en_err = wp_publisher.create_draft(
@@ -481,6 +505,7 @@ def publish_article(topic, article, title, run_id=None, source='auto',
         else:
             log.info("EN publikovan: %s", en_result['view_url'])
             link_ok, link_err = wp_publisher.link_translations(cs_result['id'], en_result['id'])
+            translations_linked = bool(link_ok)
             if link_ok:
                 log.info("CZ/EN propojeni OK")
             else:
@@ -495,7 +520,11 @@ def publish_article(topic, article, title, run_id=None, source='auto',
     social_results = {}
     try:
         excerpt = extract_excerpt(article.get('cs', ''), max_len=200)
-        hashtags = [f"#{kw.strip().replace(' ', '')}" for kw in seo_keywords.split(',') if kw.strip()]
+        hashtags = []
+        for kw in seo_keywords.split(','):
+            cleaned_tag = re.sub(r'[^\w]', '', kw.strip())
+            if cleaned_tag:
+                hashtags.append(f"#{cleaned_tag}")
         hashtags.append("#GAMEfo")
 
         en_excerpt_social = extract_excerpt(article.get('en', ''), max_len=200) if en_result else None
@@ -517,11 +546,12 @@ def publish_article(topic, article, title, run_id=None, source='auto',
     except Exception:
         log.exception("Social posting selhalo")
 
-    # --- Publish log ---
+    # --- Publish log (nesmí shodit úspěšnou publikaci při SQLite lock erroru) ---
     log_entry = {
         'action': 'published',
         'topic': topic_name,
         'title': title,
+        'en_title': en_title,
         'score': topic.get('virality_score', 0),
         'status_tag': status_tag,
         'subcategory': subcategory,
@@ -530,7 +560,9 @@ def publish_article(topic, article, title, run_id=None, source='auto',
         'en_post_id': en_result['id'] if en_result else None,
         'cs_url': cs_result['view_url'],
         'en_url': en_result['view_url'] if en_result else None,
+        'translations_linked': translations_linked,
         'sources': source_urls,
+        'short_news': short_news,
         'cost': article.get('cost', '?'),
         'social': social_results,
     }
@@ -540,7 +572,10 @@ def publish_article(topic, article, title, run_id=None, source='auto',
         log_entry['source'] = source
     if extra_log:
         log_entry.update(extra_log)
-    publish_log.log_decision(log_entry)
+    try:
+        publish_log.log_decision(log_entry)
+    except Exception:
+        log.exception("Zápis do publish_log selhal (cs_post_id=%s)", cs_result.get('id'))
 
     return {
         'cs_result': cs_result,

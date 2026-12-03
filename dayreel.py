@@ -18,7 +18,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.request
 from datetime import datetime
 from typing import Optional
 
@@ -96,8 +95,8 @@ def fetch_today_published(date_str: str) -> list:
             'game_name': game_name,
             'title': title,
             'score': row['score'] or 0,
-            'cs_post_id': data.get('cs_post_id'),
-            'en_post_id': data.get('en_post_id'),
+            'cs_post_id': data.get('cs_post_id') or data.get('wp_post_cs'),
+            'en_post_id': data.get('en_post_id') or data.get('wp_post_en'),
             'cs_url': data.get('cs_url') or data.get('view_url') or '',
             'en_url': data.get('en_url') or '',
             'en_title': data.get('en_title') or '',
@@ -141,9 +140,10 @@ def fetch_wp_featured_image(post_id: int, size: str = 'large') -> Optional[str]:
     """
     if not post_id:
         return None
+    wp_base = (config.WP_URL or 'https://gamefo.cz').rstrip('/')
     try:
         resp = requests.get(
-            f"https://gamefo.cz/wp-json/wp/v2/posts/{post_id}",
+            f"{wp_base}/wp-json/wp/v2/posts/{post_id}",
             params={'_embed': '1'},
             timeout=15,
         )
@@ -176,7 +176,7 @@ def download_clip(query: str, out_path: str) -> bool:
         return False
 
     url = videos[0].get('url') or f"https://www.youtube.com/watch?v={videos[0].get('id')}"
-    if not url:
+    if not url or not url.startswith(('https://', 'http://')):
         return False
 
     # Pokud yt-dlp napíše s extension, přepíšeme — zaručíme .mp4 výstup
@@ -188,7 +188,6 @@ def download_clip(query: str, out_path: str) -> bool:
         result = subprocess.run(
             [
                 _ytdlp_bin(),
-                url,
                 '--download-sections', f'*{TRAILER_START}-{TRAILER_END}',
                 '--force-keyframes-at-cuts',
                 '-f', 'bestvideo[height<=720]+bestaudio/best[height<=720]/best',
@@ -197,6 +196,8 @@ def download_clip(query: str, out_path: str) -> bool:
                 '--no-playlist',
                 '--quiet',
                 '--no-warnings',
+                '--',
+                url,
             ],
             capture_output=True,
             text=True,
@@ -212,8 +213,11 @@ def download_clip(query: str, out_path: str) -> bool:
         log.error("yt-dlp není nainstalován. pip install yt-dlp")
         return False
 
-    # yt-dlp někdy pojmenuje výstup jinak (např. .mkv při fallbacku) — najít skutečný soubor
-    candidates = [p for p in os.listdir(out_dir) if p.startswith(base + '.')]
+    # yt-dlp někdy pojmenuje výstup jinak (např. .mkv) — ignoruj rozpracované .part/.ytdl
+    candidates = [
+        p for p in os.listdir(out_dir)
+        if p.startswith(base + '.') and not p.endswith(('.part', '.ytdl', '.temp'))
+    ]
     if not candidates:
         return False
     actual = os.path.join(out_dir, candidates[0])
@@ -221,10 +225,56 @@ def download_clip(query: str, out_path: str) -> bool:
         os.rename(actual, out_path)
 
     if not os.path.exists(out_path) or os.path.getsize(out_path) < MIN_CLIP_BYTES:
-        log.warning("yt-dlp clip příliš malý/chybí pro '%s' (%s B)",
-                    query, os.path.getsize(out_path) if os.path.exists(out_path) else 0)
+        size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+        log.warning("yt-dlp clip příliš malý/chybí pro '%s' (%s B)", query, size)
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
         return False
     return True
+
+
+def _download_url(url: str, out_path: str) -> bool:
+    """Stáhne URL přes requests s timeoutem a limitem 15 MB. Vrací True když výsledek > 1 KB."""
+    if not url or not url.startswith(('https://', 'http://')):
+        return False
+    try:
+        resp = requests.get(
+            url,
+            headers={'User-Agent': 'GAMEfo-DayReel/1.0'},
+            timeout=20,
+            stream=True,
+        )
+        if resp.status_code != 200:
+            log.warning("Download HTTP %d (%s)", resp.status_code, url[:80])
+            resp.close()
+            return False
+        total = 0
+        max_bytes = 15 * 1024 * 1024
+        with open(out_path, 'wb') as f:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Soubor překročil {max_bytes} B")
+                f.write(chunk)
+        resp.close()
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+            return True
+        if os.path.exists(out_path):
+            os.remove(out_path)
+        return False
+    except Exception as e:
+        log.warning("Download selhal (%s): %s", url[:80], e)
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+        return False
 
 
 def download_image(game_name: str, out_path: str) -> bool:
@@ -234,23 +284,7 @@ def download_image(game_name: str, out_path: str) -> bool:
     if not url:
         log.info("Game image nenalezen pro '%s' (IGDB)", game_name)
         return False
-    try:
-        urllib.request.urlretrieve(url, out_path)
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
-            return True
-    except Exception as e:
-        log.warning("Image download selhal pro '%s': %s", game_name, e)
-    return False
-
-
-def _download_url(url: str, out_path: str) -> bool:
-    """Stáhne URL na disk. Vrací True když výsledek > 1 KB."""
-    try:
-        urllib.request.urlretrieve(url, out_path)
-        return os.path.exists(out_path) and os.path.getsize(out_path) > 1000
-    except Exception as e:
-        log.warning("Download selhal (%s): %s", url, e)
-        return False
+    return _download_url(url, out_path)
 
 
 def build_section(article: dict, idx: int) -> Optional[dict]:
@@ -318,7 +352,11 @@ def copy_music_to_public(music_filename: str) -> None:
 
 
 def _ts_string_literal(s: str) -> str:
-    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return (
+        json.dumps(str(s), ensure_ascii=False)
+        .replace('\u2028', '\\u2028')
+        .replace('\u2029', '\\u2029')
+    )
 
 
 def _narration_field(value) -> str:
@@ -396,11 +434,16 @@ def render(lang: str, date: str) -> Optional[str]:
     """Spustí `npm run render:dayreel{,-en}` a přesune MP4 do output/dayreels/."""
     script = 'render:dayreel-en' if lang == 'en' else 'render:dayreel'
     log.info("Spouštím Remotion render (%s)...", script)
-    result = subprocess.run(
-        ['npm', 'run', script],
-        cwd=PROMO_DIR,
-        capture_output=False,
-    )
+    try:
+        result = subprocess.run(
+            ['npm', 'run', script],
+            cwd=PROMO_DIR,
+            capture_output=False,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        log.error("Render timeout (600s) pro %s", lang)
+        return None
     if result.returncode != 0:
         log.error("Render selhal pro %s (exit %d)", lang, result.returncode)
         return None
@@ -419,10 +462,18 @@ def render(lang: str, date: str) -> Optional[str]:
 
 
 def cleanup_workdirs() -> None:
-    for d in (PUBLIC_DAYREEL, PUBLIC_AUDIO, PUBLIC_NARRATION):
+    """Vyčistí dočasná média DayReelu — nedotýká se article-*.mp3 z ArticleReelu."""
+    for d in (PUBLIC_DAYREEL, PUBLIC_AUDIO):
         if os.path.exists(d):
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
+    os.makedirs(PUBLIC_NARRATION, exist_ok=True)
+    for fname in os.listdir(PUBLIC_NARRATION):
+        if fname.startswith('dayreel-') or fname in ('durations-cs.json', 'durations-en.json'):
+            try:
+                os.remove(os.path.join(PUBLIC_NARRATION, fname))
+            except OSError:
+                pass
 
 
 def _gen_narration(articles_for_lang: list, lang: str, date: str, enabled: bool) -> Optional[dict]:
@@ -472,6 +523,14 @@ def _plan_narration_only(date: str, lang_choice: str) -> int:
 
 def run(date: str, lang_choice: str, dry_run: bool, narrator_enabled: bool = True,
         narrator_plan_only: bool = False) -> int:
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date or ''):
+        log.error("Neplatný formát --date '%s' (očekáváno YYYY-MM-DD).", date)
+        return 2
+    try:
+        datetime.strptime(date, '%Y-%m-%d')
+    except ValueError:
+        log.error("Neexistující datum --date '%s'.", date)
+        return 2
     log.info("DayReel: datum=%s, lang=%s, dry_run=%s, narrator=%s, plan_only=%s",
              date, lang_choice, dry_run, narrator_enabled, narrator_plan_only)
 

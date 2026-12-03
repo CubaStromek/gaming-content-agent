@@ -2,9 +2,15 @@
 /**
  * Plugin Name: GAMEfo App Views
  * Description: Anonymous article view counter from the GAMEfo mobile app.
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: GAMEfo
  * License: GPL-2.0-or-later
+ *
+ * Changelog:
+ *  1.2.0 - Atomic SQL increment (prevents lost updates), per-IP/post 60s rate limit,
+ *          post_type='post' check, explicit manage_options + wp_unslash nonce check,
+ *          delete_post_meta_by_key() on reset (flushes object cache), removed dead loop.
+ *  1.1.0 - Previous stable release.
  */
 
 if (!defined('ABSPATH')) {
@@ -27,20 +33,50 @@ add_action('rest_api_init', function () {
 });
 
 /**
- * Increment the app view counter for a given post.
+ * Increment the app view counter for a given published post (atomic + rate-limited).
  */
 function gamefo_track_app_view(WP_REST_Request $request): WP_REST_Response {
-    $post_id = $request->get_param('post_id');
+    global $wpdb;
 
+    $post_id = (int) $request->get_param('post_id');
     $post = get_post($post_id);
-    if (!$post || $post->post_status !== 'publish') {
+    if (!$post || $post->post_status !== 'publish' || $post->post_type !== 'post') {
         return new WP_REST_Response(['error' => 'Invalid post'], 404);
     }
 
-    $current = (int) get_post_meta($post_id, 'gamefo_app_views', true);
-    update_post_meta($post_id, 'gamefo_app_views', $current + 1);
+    // Per-IP + post_id 60s deduplikace proti spamu/refreshům
+    $ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : 'unknown';
+    $rl_key = 'gamefo_view_' . $post_id . '_' . md5($ip);
+    if (get_transient($rl_key)) {
+        $current = (int) get_post_meta($post_id, 'gamefo_app_views', true);
+        return new WP_REST_Response(['views' => $current, 'deduplicated' => true], 200);
+    }
+    set_transient($rl_key, 1, 60);
 
-    return new WP_REST_Response(['views' => $current + 1], 200);
+    // Atomický inkrement existujícího řádku, jinak add_post_meta($unique=true)
+    $updated = $wpdb->query($wpdb->prepare(
+        "UPDATE {$wpdb->postmeta}
+         SET meta_value = CAST(meta_value AS UNSIGNED) + 1
+         WHERE post_id = %d AND meta_key = 'gamefo_app_views'",
+        $post_id
+    ));
+
+    if (!$updated) {
+        if (!add_post_meta($post_id, 'gamefo_app_views', 1, true)) {
+            // Souběžný request mezitím řádek vložil → zkusíme inkrement znovu
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->postmeta}
+                 SET meta_value = CAST(meta_value AS UNSIGNED) + 1
+                 WHERE post_id = %d AND meta_key = 'gamefo_app_views'",
+                $post_id
+            ));
+        }
+    }
+
+    wp_cache_delete($post_id, 'post_meta');
+    $views = (int) get_post_meta($post_id, 'gamefo_app_views', true);
+
+    return new WP_REST_Response(['views' => $views], 200);
 }
 
 // --- Admin Dashboard ---
@@ -60,17 +96,20 @@ add_action('admin_menu', function () {
  * Render the App Views admin dashboard.
  */
 function gamefo_app_views_admin_page(): void {
-    global $wpdb;
-
-    // Handle reset
-    if (isset($_POST['reset_views']) && wp_verify_nonce($_POST['_wpnonce'], 'gamefo_reset_views')) {
-        $deleted = $wpdb->query(
-            "DELETE FROM {$wpdb->postmeta} WHERE meta_key = 'gamefo_app_views'"
-        );
-        echo '<div class="notice notice-success"><p>All app view statistics have been reset (' . intval($deleted) . ' records deleted).</p></div>';
+    if (!current_user_can('manage_options')) {
+        wp_die(esc_html__('You do not have permission to access this page.'));
     }
 
-    // Query all posts that have at least 1 app view, ordered by views desc, top 50
+    global $wpdb;
+
+    // Handle reset (uses WP API to properly invalidate object cache)
+    $nonce = isset($_POST['_wpnonce']) ? sanitize_text_field(wp_unslash($_POST['_wpnonce'])) : '';
+    if (isset($_POST['reset_views']) && wp_verify_nonce($nonce, 'gamefo_reset_views')) {
+        delete_post_meta_by_key('gamefo_app_views');
+        echo '<div class="notice notice-success"><p>All app view statistics have been reset.</p></div>';
+    }
+
+    // Query top 50 published posts with app views
     $results = $wpdb->get_results(
         "SELECT p.ID, p.post_title, p.post_date, pm.meta_value AS views
          FROM {$wpdb->postmeta} pm
@@ -78,25 +117,19 @@ function gamefo_app_views_admin_page(): void {
          WHERE pm.meta_key = 'gamefo_app_views'
            AND CAST(pm.meta_value AS UNSIGNED) > 0
            AND p.post_status = 'publish'
+           AND p.post_type = 'post'
          ORDER BY CAST(pm.meta_value AS UNSIGNED) DESC
          LIMIT 50"
     );
 
-    $total_views    = 0;
-    $tracked_posts  = count($results);
-
-    foreach ($results as $row) {
-        $total_views += (int) $row->views;
-    }
-
-    // For accurate tracked posts count (beyond top 50), query separately
     $full_tracked = (int) $wpdb->get_var(
         "SELECT COUNT(DISTINCT pm.post_id)
          FROM {$wpdb->postmeta} pm
          INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
          WHERE pm.meta_key = 'gamefo_app_views'
            AND CAST(pm.meta_value AS UNSIGNED) > 0
-           AND p.post_status = 'publish'"
+           AND p.post_status = 'publish'
+           AND p.post_type = 'post'"
     );
 
     $full_total_views = (int) $wpdb->get_var(
@@ -105,7 +138,8 @@ function gamefo_app_views_admin_page(): void {
          INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
          WHERE pm.meta_key = 'gamefo_app_views'
            AND CAST(pm.meta_value AS UNSIGNED) > 0
-           AND p.post_status = 'publish'"
+           AND p.post_status = 'publish'
+           AND p.post_type = 'post'"
     );
 
     $avg_views = $full_tracked > 0 ? round($full_total_views / $full_tracked, 1) : 0;

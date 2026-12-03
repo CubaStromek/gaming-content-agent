@@ -56,13 +56,76 @@ def record_failure(feed_name):
                WHERE feed_name = ?""",
             (datetime.now().isoformat(), feed_name),
         )
-        conn.commit()
-
         row = conn.execute(
             "SELECT consecutive_failures FROM feed_health WHERE feed_name = ?",
             (feed_name,),
         ).fetchone()
+        conn.commit()
         return row["consecutive_failures"] >= MAX_CONSECUTIVE_FAILURES
+    finally:
+        conn.close()
+
+
+def record_batch(results):
+    """Dávkově zapíše výsledky stahování všech feedů v jedné SQLite transakci.
+
+    Args:
+        results: iterovatelná posloupnost dvojic (feed_name, success_bool)
+
+    Returns:
+        Seznam názvů feedů, které právě dosáhly/překročily MAX_CONSECUTIVE_FAILURES.
+    """
+    exceeded = []
+    now = datetime.now().isoformat()
+    conn = get_db()
+    try:
+        for feed_name, success in results:
+            _ensure_entry(conn, feed_name)
+            if success:
+                conn.execute(
+                    """UPDATE feed_health
+                       SET consecutive_failures = 0,
+                           total_success = total_success + 1,
+                           last_success = ?
+                       WHERE feed_name = ?""",
+                    (now, feed_name),
+                )
+            else:
+                conn.execute(
+                    """UPDATE feed_health
+                       SET consecutive_failures = consecutive_failures + 1,
+                           total_failure = total_failure + 1,
+                           last_failure = ?
+                       WHERE feed_name = ?""",
+                    (now, feed_name),
+                )
+                row = conn.execute(
+                    "SELECT consecutive_failures FROM feed_health WHERE feed_name = ?",
+                    (feed_name,),
+                ).fetchone()
+                if row and row["consecutive_failures"] >= MAX_CONSECUTIVE_FAILURES:
+                    exceeded.append(feed_name)
+        conn.commit()
+    finally:
+        conn.close()
+    return exceeded
+
+
+def rename_feed(old_name, new_name):
+    """Přejmenuje záznam feedu v feed_health (aby při přejmenování v UI neosiřel)."""
+    if not old_name or not new_name or old_name == new_name:
+        return
+    conn = get_db()
+    try:
+        exists_new = conn.execute(
+            "SELECT 1 FROM feed_health WHERE feed_name = ?", (new_name,)
+        ).fetchone()
+        if not exists_new:
+            conn.execute(
+                "UPDATE feed_health SET feed_name = ? WHERE feed_name = ?",
+                (new_name, old_name),
+            )
+            conn.commit()
     finally:
         conn.close()
 
@@ -114,6 +177,8 @@ def get_feed_health(feed_name):
                 "consecutive_failures": 0,
                 "total_success": 0,
                 "total_failure": 0,
+                "last_success": None,
+                "last_failure": None,
             }
         return {
             "consecutive_failures": row["consecutive_failures"],

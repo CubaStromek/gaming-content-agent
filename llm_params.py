@@ -40,3 +40,40 @@ def response_text(message) -> str:
     return "".join(
         b.text for b in message.content if getattr(b, 'type', None) == 'text'
     )
+
+
+# Jediný zdroj pravdy pro ceník Claude modelů (input, output, cache_read, cache_write $/MTok).
+# Pořadí je důležité: specifičtější prefix (`haiku-5`) musí být před obecným `haiku`.
+MODEL_PRICING = (
+    ('haiku-5', (0.10, 0.50, 0.01, 0.125)),
+    ('opus', (5.00, 25.00, 0.50, 6.25)),
+    ('sonnet', (3.00, 15.00, 0.30, 3.75)),
+    ('haiku', (1.00, 5.00, 0.10, 1.25)),
+)
+
+
+def pricing_for(model: str) -> tuple:
+    """Vrátí sazbu (input, output, cache_read, cache_write) v $/MTok pro daný model."""
+    m = (model or '').lower()
+    for key, rates in MODEL_PRICING:
+        if key in m:
+            return rates
+    return (3.00, 15.00, 0.30, 3.75)
+
+
+def estimate_cost(usage, model: str) -> tuple:
+    """Odhad ceny volání z usage objektu. Vrací (total_cost_usd, cache_read, cache_write)."""
+    p_in, p_out, p_cr, p_cw = pricing_for(model)
+    raw_cr = getattr(usage, 'cache_read_input_tokens', 0)
+    raw_cw = getattr(usage, 'cache_creation_input_tokens', 0)
+    cache_read = raw_cr if isinstance(raw_cr, int) else 0
+    cache_write = raw_cw if isinstance(raw_cw, int) else 0
+    in_tok = getattr(usage, 'input_tokens', 0) or 0
+    out_tok = getattr(usage, 'output_tokens', 0) or 0
+    total = (
+        (in_tok / 1_000_000) * p_in
+        + (out_tok / 1_000_000) * p_out
+        + (cache_read / 1_000_000) * p_cr
+        + (cache_write / 1_000_000) * p_cw
+    )
+    return total, cache_read, cache_write
