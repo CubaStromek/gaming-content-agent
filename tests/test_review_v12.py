@@ -119,6 +119,22 @@ class TestLlmPricing:
         assert opus5 == pytest.approx(30.0)
         assert sonnet == pytest.approx(18.0)
 
+    def test_estimate_cost_5_x_models(self):
+        usage = MagicMock(input_tokens=1_000_000, output_tokens=1_000_000,
+                          cache_read_input_tokens=1_000_000, cache_creation_input_tokens=1_000_000)
+        opus55, _, _ = llm_params.estimate_cost(usage, 'claude-opus-5-5')
+        sonnet55, _, _ = llm_params.estimate_cost(usage, 'claude-sonnet-5-5')
+        assert opus55 == pytest.approx(4.0 + 20.0 + 0.20 + 5.0)
+        assert sonnet55 == pytest.approx(2.0 + 10.0 + 0.10 + 2.50)
+        assert llm_params.is_modern('claude-opus-5-5')
+        assert llm_params.is_modern('claude-sonnet-5-5')
+        opus56, _, _ = llm_params.estimate_cost(usage, 'claude-opus-5-6')
+        sonnet56, _, _ = llm_params.estimate_cost(usage, 'claude-sonnet-5-6')
+        assert opus56 == pytest.approx(opus55)
+        assert sonnet56 == pytest.approx(sonnet55)
+        assert llm_params.is_modern('claude-opus-5-6')
+        assert llm_params.is_modern('claude-sonnet-5-6')
+
 
 # ── 4. article_postprocess (embed, stack, idempotence, QA) ──────────────────
 

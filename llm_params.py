@@ -43,9 +43,14 @@ def response_text(message) -> str:
 
 
 # Jediný zdroj pravdy pro ceník Claude modelů (input, output, cache_read, cache_write $/MTok).
-# Pořadí je důležité: specifičtější prefix (`haiku-5`) musí být před obecným `haiku`.
+# Pořadí je důležité: specifičtější prefix (`haiku-5`, `opus-5-6`, `sonnet-5-6`, …)
+# musí být před obecným `haiku`/`opus`/`sonnet`.
 MODEL_PRICING = (
     ('haiku-5', (0.10, 0.50, 0.01, 0.125)),
+    ('opus-5-6', (4.00, 20.00, 0.20, 5.00)),
+    ('opus-5-5', (4.00, 20.00, 0.20, 5.00)),
+    ('sonnet-5-6', (2.00, 10.00, 0.10, 2.50)),
+    ('sonnet-5-5', (2.00, 10.00, 0.10, 2.50)),
     ('opus', (5.00, 25.00, 0.50, 6.25)),
     ('sonnet', (3.00, 15.00, 0.30, 3.75)),
     ('haiku', (1.00, 5.00, 0.10, 1.25)),

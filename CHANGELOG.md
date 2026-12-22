@@ -1,5 +1,13 @@
 # Changelog — Gaming Content Agent
 
+## 2026-12-22 — Opus 5.6 a Sonnet 5.6
+
+- Český článek: `ARTICLE_MODEL` = `claude-opus-5-6` (dřív `claude-opus-5`), `effort=low` beze změny.
+- Anglická lokalizace: `TRANSLATION_MODEL` = `claude-sonnet-5-6` (dřív `claude-sonnet-4-6`).
+  Sonnet 5.6 přemýšlí vždy, proto nový `TRANSLATION_EFFORT` (výchozí `low`).
+- Ceník v `llm_params.py` zná Opus 5.6 (4/20 $, cache read 0,20 $) a Sonnet 5.6 (2/10 $, cache read 0,10 $).
+- Odmítnutí modelem (`stop_reason=refusal`) vrací u článku, lokalizace i podcastu chybu místo prázdného textu.
+
 ## 2026-12-03 — 1.2 — Bezpečnostní, spolehlivostní a funkční audit (Code Review + 10 vylepšení)
 
 Kompletní oprava všech nálezů z hloubkového code review (kritické, vysoké, střední i drobné vady) a implementace 10 provozních vylepšení napříč Python pipeline, Flask dashboardem, frontendem a všemi 3 WordPress PHP pluginy.

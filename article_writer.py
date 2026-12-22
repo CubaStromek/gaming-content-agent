@@ -349,9 +349,12 @@ Vygeneruj nyní EN metadata a anglickou verzi ve formátu popsaném výše."""
     }]
 
     try:
-        message = _call_api(client, config.TRANSLATION_MODEL, 8192, 0.7, messages)
+        message = _call_api(client, config.TRANSLATION_MODEL, 8192, 0.7, messages,
+                            effort=config.TRANSLATION_EFFORT)
         if message.stop_reason == 'max_tokens':
             return {'error': 'EN výstup useknut na max_tokens'}
+        if message.stop_reason == 'refusal':
+            return {'error': 'EN lokalizaci model odmítl (stop_reason=refusal)'}
 
         text = _response_text(message)
 
@@ -611,6 +614,10 @@ Vygeneruj nyní výstup ve formátu popsaném výše (KEYWORD/TITULEK/META/RUBRI
         if message.stop_reason == 'max_tokens':
             log.error("Výstup useknut na max_tokens (%d) — článek by byl neúplný", max_tokens)
             return {'error': f'Output truncated at max_tokens={max_tokens}'}
+        if message.stop_reason == 'refusal':
+            # Modely řady 5 odmítají přes bezpečnostní filtr jako HTTP 200 bez textu.
+            log.error("Model generování článku odmítl (stop_reason=refusal)")
+            return {'error': 'Model generování článku odmítl (stop_reason=refusal)'}
 
         result_text = _response_text(message)
 
@@ -851,6 +858,8 @@ Start directly with the script, no preamble."""
                             effort=config.ARTICLE_EFFORT)
         if getattr(message, 'stop_reason', None) == 'max_tokens':
             return {'error': 'Podcast script useknut na max_tokens'}
+        if getattr(message, 'stop_reason', None) == 'refusal':
+            return {'error': 'Podcast script model odmítl (stop_reason=refusal)'}
 
         script = _response_text(message).strip()
 

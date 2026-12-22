@@ -21,8 +21,8 @@ RSS Feeds → rss_scraper.py → claude_analyzer.py → topic_relevance / topic_
 
 - **Spuštění:** `python auto_publish.py` (autopublish), `python main.py` (report), nebo `python web_app.py` (web UI, v1.2)
 - **Deduplikace a historie:** SQLite `data/gamefo.db` (`processed_articles`, `publish_log`, `feed_health`, `social_posts`, `cleanup_log`) — čistí po 30 dnech
-- **Modely:** analýza, relevance a dedup Haiku 5.5 (parametry a centrální ceník v `llm_params.py`) · český článek Opus 5 (`ARTICLE_MODEL`, `effort=low`) · anglická lokalizace Sonnet 4.6 (`TRANSLATION_MODEL`)
-- **Náklady:** ~$0.07/článek u krátkých novinek (`short_news`), ~$0.16 u delších analýz (CZ Opus 5 + EN Sonnet 4.6)
+- **Modely:** analýza, relevance a dedup Haiku 5.5 (parametry a centrální ceník v `llm_params.py`) · český článek Opus 5.6 (`ARTICLE_MODEL`, `effort=low`) · anglická lokalizace Sonnet 5.6 (`TRANSLATION_MODEL`, `effort=low`); od 22. 12. 2026
+- **Náklady:** ~$0.07/článek u krátkých novinek (`short_news`), ~$0.16 u delších analýz (změřeno na CZ Opus 5 + EN Sonnet 4.6, před přechodem na 5.6)
 
 ---
 

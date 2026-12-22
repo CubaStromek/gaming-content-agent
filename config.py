@@ -126,18 +126,25 @@ MIN_VIRALITY_SCORE = _env_int("MIN_VIRALITY_SCORE", 50)
 # Měřeno 15. 8. 2026 na článku o S.T.A.L.K.E.R. 2: Sonnet 4.6 zaměnil příčinu
 # a následek (vinil systém A-Life místo toho, že nefungoval), Opus 5 tutéž
 # pasáž napsal správně a doplnil kontext, který ve zdroji nebyl.
-ARTICLE_MODEL = os.getenv("ARTICLE_MODEL", "claude-opus-5")
+# Od 22. 12. 2026 Opus 5.6 ($4/$20 za MTok místo $5/$25 u Opusu 5).
+ARTICLE_MODEL = os.getenv("ARTICLE_MODEL", "claude-opus-5-6")
 
 # Hloubka přemýšlení u českého článku (low | medium | high | xhigh | max).
 # Opus 5 má adaptivní thinking zapnutý defaultně na `high` a thinking se účtuje
 # jako výstupní tokeny — po přechodu 16. 8. 2026 vyskočil výstup CZ fáze na
 # ~5 000 tokenů (Sonnet 4.6 zvládal CZ+EN dohromady za ~3 200) a cena za článek
 # z $0,067 na $0,21. Přepis novinky ze tří scrapnutých zdrojů `high` nepotřebuje.
+# Opus 5.6 přemýšlí vždy (vypnout nejde) a jeho default je `medium`; `low` platí dál.
 ARTICLE_EFFORT = os.getenv("ARTICLE_EFFORT", "low")
 
 # Model pro anglickou lokalizaci a EN metadata. Překlad hotového českého textu
 # je mechanická práce — nemá smysl na ni platit sazbu Opusu.
-TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "claude-sonnet-4-6")
+# Od 22. 12. 2026 Sonnet 5.6 ($2/$10 za MTok místo $3/$15 u Sonnetu 4.6).
+TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "claude-sonnet-5-6")
+
+# Sonnet 4.6 bez nastavení nepřemýšlel. Sonnet 5.6 přemýšlí vždy (default
+# `medium`) a přemýšlení se platí jako výstup; na překlad stačí `low`.
+TRANSLATION_EFFORT = os.getenv("TRANSLATION_EFFORT", "low")
 
 # Model pro analýzu (přepisovatelný přes .env). Haiku je řádově levnější než Sonnet
 # a pro výběr top témat z RSS feedů plně dostačuje. Od 8. 10. 2026 Haiku 5.5
